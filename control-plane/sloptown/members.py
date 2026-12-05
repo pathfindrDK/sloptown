@@ -27,11 +27,26 @@ class MembersUnavailable(Exception):
     pass
 
 
-async def _fetch(project_id: str) -> dict[str, Any]:
+async def _get(project_id: str) -> httpx.Response:
     token = await miira.service_token()
     url = f"{get_settings().miira_api_base.rstrip('/')}/api/vibe/{project_id}/members"
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+        return await client.get(url, headers={"Authorization": f"Bearer {token}"})
+
+
+async def file_known(project_id: str) -> bool:
+    """Whether Miira has a Vibe file with this id (members API 200), False on its 404.
+    Raises MiiraError / httpx.HTTPError when Miira can't tell. Never touches the cache."""
+    r = await _get(project_id)
+    if r.status_code == 404:
+        return False
+    if r.status_code != 200:
+        raise MiiraError(f"members fetch failed: {r.status_code}")
+    return True
+
+
+async def _fetch(project_id: str) -> dict[str, Any]:
+    r = await _get(project_id)
     if r.status_code == 404:
         return {"fileId": project_id, "version": "missing", "members": []}
     if r.status_code != 200:

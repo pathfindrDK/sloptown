@@ -36,6 +36,7 @@ router = APIRouter()
 
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 EDGE_CODE_TTL = timedelta(minutes=2)
+DEFAULT_TITLE = "Ny Vibe"
 
 
 def host_url(slug: str, preview: bool = False) -> str:
@@ -65,13 +66,16 @@ def project_json(p: Project, role: str) -> dict[str, Any]:
         "title": p.title,
         "kind": p.kind,
         "slug": p.slug,
+        "titleState": p.title_state or "set",
+        "slugMatchesTitle": slug_matches_title(p),
         "ownerSub": p.owner_sub,
         "myRole": role,
         "status": p.status,
         "previewUrl": host_url(p.slug, preview=True) + "/",
         "appUrl": host_url(p.slug) + "/" if p.published_sha else None,
         "publishedSha": p.published_sha,
-        "public": p.public,
+        "public": (p.app_access or "members") == "public",
+        "access": p.app_access or "members",
         "description": p.description,
         "style": p.style,
         "palette": p.palette,
@@ -88,7 +92,8 @@ MISLEADING_SLUG_WORDS = frozenset({
 })
 
 
-def make_slug(title: str) -> str:
+def slug_base(title: str) -> str:
+    """The readable part of a host name for `title` (make_slug adds a random suffix)."""
     base = title.lower()
     for a, b in (("æ", "ae"), ("ø", "oe"), ("å", "aa")):
         base = base.replace(a, b)
@@ -97,7 +102,18 @@ def make_slug(title: str) -> str:
         base = "vibe"
     if base.startswith("preview"):
         base = "vibe-" + base
-    return f"{base}-{secrets.token_hex(3)}"
+    return base
+
+
+def make_slug(title: str) -> str:
+    return f"{slug_base(title)}-{secrets.token_hex(3)}"
+
+
+def slug_matches_title(p: Project) -> bool:
+    """False once the title has moved on from the one the host name was made from. The
+    host never follows a new title by itself: links people were given would break, so
+    the owner updates it on purpose (POST /api/projects/{pid}/slug)."""
+    return p.slug.rsplit("-", 1)[0] == slug_base(p.title)
 
 
 def normalize_id(file_id: str) -> str:
@@ -149,10 +165,13 @@ async def create_project(
     if await db.get(Project, pid) is not None:
         raise ApiError(409, "exists", "Vibe findes allerede")
     slot = await claim(db, pid)
-    title = (title or "Ny Vibe").strip()[:120] or "Ny Vibe"
+    named = (title or "").strip()[:120].strip()
+    title = named or DEFAULT_TITLE
     project = Project(
         id=pid,
         title=title,
+        # No name given: the AI names the Vibe after its first turn (naming.py).
+        title_state="set" if named else "default",
         kind=kind,
         slug=make_slug(title),
         owner_sub=principal.sub,
@@ -192,6 +211,9 @@ async def create_project(
         project.status = "error"
         await db.commit()
         raise
+    from .naming import sync_page_title  # naming imports this module
+
+    await sync_page_title(project)  # a name typed on the start screen goes in the tab too
     return project
 
 
@@ -228,6 +250,7 @@ async def list_projects(principal: CurrentPrincipal, db: Db) -> list[dict[str, A
         await db.execute(
             select(Project)
             .where(or_(Project.owner_sub == principal.sub, Project.id.in_(shared_ids)))
+            .where(Project.status != "cloning")
             .order_by(Project.updated_at.desc())
         )
     ).scalars().all()
@@ -282,9 +305,15 @@ async def get_project(pid: str, principal: CurrentPrincipal, db: Db, request: Re
     return {**project_json(project, role), "publishPending": await pending_fix(db, pid) is not None}
 
 
+AppAccess = Literal["members", "miira", "public"]
+
+
 class PatchBody(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
+    # Who opens the published app: "members" < "miira" < "public". `public` is the older
+    # two-way switch (true = "public", false = "members"); `access` wins when both come.
+    access: AppAccess | None = None
     public: bool | None = None
     style: str | None = None
     palette: str | None = None
@@ -293,25 +322,46 @@ class PatchBody(BaseModel):
 @router.patch("/api/projects/{pid}")
 async def patch_project(pid: str, body: PatchBody, principal: CurrentPrincipal, db: Db, request: Request) -> dict[str, Any]:
     project, role = await require_project(db, principal, pid, "editor")
-    if body.public is not None and role != "owner":
-        raise ApiError(403, "owner_only", "Kun ejeren kan gøre appen offentlig eller lukke den igen")
+    access = body.access or (None if body.public is None else ("public" if body.public else "members"))
+    if access is not None and role != "owner":
+        raise ApiError(403, "owner_only", "Kun ejeren kan ændre, hvem der kan åbne appen")
     if body.title is not None:
         old = project.title
         project.title = body.title.strip()
-        audit(db, "project.rename", actor_sub=principal.sub, project_id=pid, details={"from": old, "to": project.title}, request=request)
+        # A person's title (or the studio confirming it mirrored the AI's to Miira): the
+        # AI never renames it again. The host name stays (slug_matches_title).
+        project.title_state = "set"
+        if project.title != old:
+            audit(db, "project.rename", actor_sub=principal.sub, project_id=pid, details={"from": old, "to": project.title}, request=request)
     if body.description is not None and body.description.strip() != project.description:
         project.description = body.description.strip()
         audit(db, "project.describe", actor_sub=principal.sub, project_id=pid, details={"length": len(project.description)}, request=request)
-    if body.public is not None and body.public != project.public:
-        project.public = body.public
-        audit(db, "project.visibility", actor_sub=principal.sub, project_id=pid, details={"public": project.public}, request=request)
+    if access is not None and access != project.app_access:
+        old_access = project.app_access
+        project.app_access = access
+        project.public = access == "public"
+        audit(db, "project.visibility", actor_sub=principal.sub, project_id=pid,
+              details={"from": old_access, "access": access, "public": project.public}, request=request)
     if (body.style is not None and body.style != project.style) or (
         body.palette is not None and body.palette != project.palette
     ):
         await change_design(db, project, principal, request, body.style, body.palette)
     await db.commit()
     await db.refresh(project)
+    if body.title is not None:
+        await sync_title_now(project)
     return project_json(project, role)
+
+
+async def sync_title_now(project: Project) -> dict | None:
+    """The page title, now, unless a turn is running: that turn's end does it then."""
+    from .naming import sync_page_title  # naming imports this module
+    from .threads import turns
+
+    async with turns.lock(project.id):
+        if turns.running_turn(project.id):
+            return None
+        return await sync_page_title(project)
 
 
 async def change_design(
@@ -335,6 +385,34 @@ async def change_design(
           details={"from": before, "to": {"style": project.style, "palette": project.palette}, "commit": out.get("sha")},
           request=request)
     hub.publish(f"project:{project.id}", "files.changed", {"paths": out.get("files", [])})
+
+
+@router.post("/api/projects/{pid}/slug")
+async def update_slug(pid: str, principal: CurrentPrincipal, db: Db, request: Request) -> dict[str, Any]:
+    """Give the Vibe a host name made from its current title (owner only; the studio
+    confirms first). The old `<slug>` and `preview-<slug>` hosts stop answering at once:
+    no redirect, so a name the teacher wanted gone (a pupil's name, a wrong subject) is
+    gone. Nothing else moves: containers are addressed by project id, host cookies are
+    host-only (the new host signs people in again through /auth/app-login), the edge's
+    on-demand certificate for the new host is vouched for by /edge/tls-ask, and Miira's
+    own links open the app through app-session, which uses the new host."""
+    project, role = await require_project(db, principal, pid, "owner")
+    if slug_matches_title(project):
+        raise ApiError(409, "slug_matches", "Adressen passer allerede til navnet")
+    from .publishing import pending_fix  # publishing imports this module
+
+    if await pending_fix(db, pid) is not None:
+        raise ApiError(409, "publish_pending", "Vent til udgivelsen er færdig")
+    old = project.slug
+    project.slug = make_slug(project.title)
+    audit(db, "project.slug", actor_sub=principal.sub, project_id=pid,
+          details={"from": old, "to": project.slug, "published": project.published_sha is not None}, request=request)
+    await db.commit()
+    await db.refresh(project)
+    out = project_json(project, role)
+    hub.publish(f"project:{pid}", "project.updated",
+                {k: out[k] for k in ("slug", "slugMatchesTitle", "previewUrl", "appUrl")})
+    return out
 
 
 # Publishing (export, the pre-publish check, release) lives in publishing.py.

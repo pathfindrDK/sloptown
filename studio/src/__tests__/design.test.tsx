@@ -23,6 +23,8 @@ const project = (over: Partial<Project> = {}): Project => ({
   title: "Quiz",
   kind: "webapp",
   slug: "quiz-1",
+  titleState: "set",
+  slugMatchesTitle: true,
   ownerSub: "s-t",
   myRole: "owner",
   status: "ready",
@@ -30,6 +32,7 @@ const project = (over: Partial<Project> = {}): Project => ({
   appUrl: null,
   publishedSha: null,
   public: false,
+  access: "members",
   description: "",
   style: "miira",
   palette: "hav",
@@ -165,5 +168,45 @@ describe("design in Indstillinger", () => {
     renderSettings(project({ kind: "scratch", style: null, palette: null }));
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByText("Designsystem")).toBeNull();
+  });
+});
+
+describe("who can open the app, in Indstillinger", () => {
+  const renderSettings = (p: Project) => {
+    const onChange = vi.fn();
+    render(
+      <LocaleProvider locale="da">
+        <ShellProvider shell={standaloneShell(() => {})}>
+          <SettingsPanel project={p} onChange={onChange} onAskAi={vi.fn()} onUnpublish={vi.fn()} />
+        </ShellProvider>
+      </LocaleProvider>,
+    );
+    return onChange;
+  };
+  const radios = () => screen.getAllByRole("radio").filter((r) => r.closest('[aria-labelledby="settings-access"]'));
+
+  it("offers three tiers from narrow to wide and saves the owner's pick", async () => {
+    const update = vi.spyOn(api, "updateProject").mockResolvedValue(project({ access: "miira" }));
+    const onChange = renderSettings(project());
+    await screen.findByText("Hvem kan åbne den udgivne app?");
+    expect(radios().map((r) => r.querySelector("strong")?.textContent)).toEqual([
+      "Kun gennem Miira",
+      "Alle med et Miira-login",
+      "Offentlig",
+    ]);
+    expect(radios()[0].getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("radio", { name: /Alle med et Miira-login/ }));
+    await waitFor(() => expect(onChange).toHaveBeenCalled());
+    expect(update).toHaveBeenCalledWith("p1", { access: "miira" });
+  });
+
+  it("is the owner's choice, and reads an older control plane's `public`", async () => {
+    renderSettings(project({ myRole: "editor", access: "miira" }));
+    await screen.findByText("Hvem kan åbne den udgivne app?");
+    expect(radios().every((r) => (r as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.getByRole("radio", { name: /Alle med et Miira-login/ }).getAttribute("aria-checked")).toBe("true");
+    cleanup();
+    renderSettings({ ...project({ public: true }), access: undefined } as unknown as Project);
+    expect((await screen.findByRole("radio", { name: /Offentlig/ })).getAttribute("aria-checked")).toBe("true");
   });
 });

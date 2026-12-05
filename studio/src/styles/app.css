@@ -1141,10 +1141,21 @@ textarea.field {
 }
 .conversation__status {
   display: flex;
-  align-items: center;
-  gap: var(--miira-space-2);
+  flex-direction: column;
+  gap: var(--miira-space-1);
   font-size: var(--miira-font-size-sm);
   color: var(--miira-color-text-muted);
+}
+.conversation__status-line {
+  display: flex;
+  align-items: center;
+  gap: var(--miira-space-2);
+}
+.conversation__status-time {
+  font-variant-numeric: tabular-nums;
+}
+.conversation__status-hint {
+  font-size: var(--miira-font-size-xs);
 }
 .msg {
   display: flex;
@@ -1279,6 +1290,10 @@ textarea.field {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tool__body.tool__body--prose {
+  font-family: inherit;
+  font-size: var(--miira-font-size-sm);
 }
 .tool__body {
   margin: 0;

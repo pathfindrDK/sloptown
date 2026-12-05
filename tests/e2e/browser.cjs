@@ -6,7 +6,8 @@
 // use), creates a Vibe through the /drive/new deep link, and checks inside the
 // embedded studio: drive:init/launch-token handshake, terms modal, editor chrome,
 // the preview iframe served by the vibe-dev container through the edge, the file
-// tree, and a read-only code tab. Screenshots go to $OUT (default /out).
+// tree, and a read-only code tab; then "Lav en kopi" in the drive opens the copy in the
+// studio. Screenshots go to $OUT (default /out).
 // Fails on any uncaught page error in the studio frame.
 const { chromium } = require("playwright");
 
@@ -83,6 +84,22 @@ const step = (msg) => console.log(`- ${msg}`);
     step("opened web/src/App.tsx in a read-only code tab");
 
     await page.screenshot({ path: `${OUT}/browser-editor.png` });
+
+    // "Lav en kopi" in the drive (docs/miira-integration.md §9): fake Miira asks SlopTown
+    // for a copy, polls, and opens the new file once it is ready. It opens straight into
+    // the editor (no "what do you want to build"), with the app in its preview.
+    await page.goto(`${MIIRA}/`);
+    page.once("dialog", (d) => { errors.push(`copy failed: ${d.message()}`); d.dismiss(); });
+    await page.locator("li", { hasText: fileId }).getByRole("button", { name: "Lav en kopi" }).click();
+    await page.waitForURL((u) => /\/files\/[0-9a-f-]+$/.test(u.pathname) && !u.pathname.endsWith(fileId), { timeout: 300000 });
+    const copyId = page.url().split("/").pop();
+    step(`"Lav en kopi" made Vibe ${copyId}`);
+    await editor.waitFor({ timeout: 120000 });
+    if (await webapp.isVisible()) throw new Error("the copy asks what to build: it is empty");
+    await preview.locator("#root *").first().waitFor({ timeout: 90000 });
+    await page.screenshot({ path: `${OUT}/browser-copy.png` });
+    step("the copy opens in the embedded studio with the app in its preview");
+
     if (errors.length) throw new Error(`errors in the studio frame:\n${errors.join("\n")}`);
     console.log("browser test: ok");
   } catch (e) {

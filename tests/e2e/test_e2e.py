@@ -22,6 +22,9 @@ What it covers, in order:
     calls; reset and grant lift them
 11. a "fra bunden" project: empty workspace, an AI turn, download as .zip, and no
     preview, app host or publish
+12. "Lav en kopi" (contract §9): fake Miira copies the Vibe through /miira/v1; the copy
+    opens in the studio with the code, the asset and empty tables, no history, chat or
+    publishing, and the two change independently (database checks need E2E_PODMAN_SOCK)
 """
 
 import json
@@ -104,7 +107,7 @@ def client() -> httpx.Client:
     if not DOMAIN:
         return httpx.Client(transport=EdgeTransport(), timeout=60, follow_redirects=False)
     c = httpx.Client(timeout=60, follow_redirects=False)
-    # With a real Miira the public stack runs without the gate (docs/miira-integration.md §11).
+    # With a real Miira the public stack runs without the gate (docs/miira-integration.md §12).
     if os.environ.get("E2E_GATE_PASSWORD"):
         c.cookies.set("sloptown_gate", _gate_cookie(), domain=f".{DOMAIN}")
     return c
@@ -520,3 +523,116 @@ def test_11_scratch_project_is_never_served():
         url = S["app_url"].replace(S["project"]["slug"], host) + "/"
         r = client().get(url)
         assert r.status_code == 404 or (DOMAIN and r.status_code >= 400), f"{url} must not be served: {r.status_code}"
+
+
+# --- 12: "Lav en kopi" (docs/miira-integration.md §9) ----------------------------------------
+
+# The test reads and writes the Vibes' SQLite through the libpod API (run.sh mounts the
+# Podman socket here). Without it the database checks are skipped, the rest still runs.
+PODMAN_SOCK = os.environ.get("E2E_PODMAN_SOCK", "")
+SQL = ("import sys, json, sqlite3; c = sqlite3.connect('/workspace/.data/app.sqlite'); "
+       "r = c.execute(sys.argv[1]).fetchall(); c.commit(); print(json.dumps(r))")
+
+
+def sql(container: str, statement: str) -> Any:
+    with httpx.Client(transport=httpx.HTTPTransport(uds=PODMAN_SOCK), base_url="http://podman/v5.0.0/libpod",
+                      timeout=60) as c:
+        r = c.post(f"/containers/{container}/exec",
+                   json={"Cmd": ["python3", "-c", SQL, statement], "AttachStdout": True, "AttachStderr": True, "Tty": True})
+        assert r.status_code == 201, r.text
+        exec_id = r.json()["Id"]
+        out = c.post(f"/exec/{exec_id}/start", json={"Detach": False, "Tty": True}).text
+        code = c.get(f"/exec/{exec_id}/json").json().get("ExitCode")
+    assert code == 0, f"{statement!r} in {container}: {out[-500:]}"
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def run_turn(st: httpx.Client, thread_id: str, text: str, uploads: list[str] | None = None) -> dict:
+    r = ok(st.post(f"{STUDIO}/api/threads/{thread_id}/messages", json={"text": text, "uploads": uploads or []}), 202)
+    assert r["queued"] is False, r
+    return r
+
+
+def wait_commit(st: httpx.Client, pid: str, thread_id: str) -> dict:
+    return wait_for(
+        lambda: (c := ok(st.get(f"{STUDIO}/api/projects/{pid}/history"))["commits"][0])["threadId"] == thread_id and c,
+        TURN_TIMEOUT, "the turn's commit", every=2,
+    )
+
+
+def test_12_miira_copies_a_vibe_and_the_copy_opens_in_the_studio():
+    if REAL_MIIRA:
+        pytest.skip("Lav en kopi in miira3 is task #1758; this step drives fake-miira's copy")
+    st, fid = S["studio"], S["fid"]
+    # The clone API is reachable through the edge, ungated, and refuses calls without a token.
+    r = client().get(f"{STUDIO}/miira/v1/projects/{fid}/clone")
+    assert r.status_code == 401 and r.json()["error"] == "unauthorized", r.text
+
+    # The original: recognisable code and an asset from an AI turn (a chat image goes into
+    # the public library), and a table with rows (plus the members table test_08 filled).
+    png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                        "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+    up = ok(st.post(f"{STUDIO}/api/projects/{fid}/uploads", params={"name": "E2E logo.png"}, content=png), 201)
+    marker = f"E2E-KOPI-{uuid.uuid4().hex[:8]}"
+    run_turn(st, S["thread"], f"Skriv {marker} som overskrift i App.tsx og brug logoet", [up["id"]])
+    head = wait_commit(st, fid, S["thread"])
+    assert "web/src/App.tsx" in head["files"] and "web/public/E2E-logo.png" in head["files"], head
+    if PODMAN_SOCK:
+        sql(f"vibe-dev-{fid}", "CREATE TABLE IF NOT EXISTS e2e_svar (id INTEGER PRIMARY KEY, elev TEXT, svar TEXT)")
+        sql(f"vibe-dev-{fid}", f"INSERT INTO e2e_svar (elev, svar) VALUES ('{STUDENT_NAME}', 'hemmeligt svar')")
+        assert sql(f"vibe-dev-{fid}", "SELECT count(*) FROM members")[0][0] > 0, "test_08's class share was synced"
+
+    # Mette picks "Lav en kopi" in the drive; fake Miira runs §9 and makes the file once ready.
+    source_title = ok(st.get(f"{STUDIO}/api/projects/{fid}"))["title"]
+    started = time.monotonic()
+    r = S["miira"].post(f"{MIIRA}/api/files/{fid}/copy", timeout=600)
+    copy = ok(r, 201)
+    cid = copy["id"]
+    print(f"copy {cid} ready in {time.monotonic() - started:.1f}s")
+    assert copy["title"].startswith("Kopi af ") and cid != fid
+
+    # It opens in the studio like any Vibe she owns: launch token, project, files, preview.
+    cs = client()
+    r = ok(cs.post(f"{STUDIO}/api/auth/launch", json={"launchToken": miira_launch(S["miira"], cid)}))
+    cs.headers["authorization"] = f"Bearer {r['token']}"
+    p = ok(cs.get(f"{STUDIO}/api/projects/{cid}"))
+    assert p["status"] == "ready" and p["myRole"] == "owner" and p["title"] == copy["title"], p
+    assert p["appUrl"] is None and p["publishedSha"] is None and p["access"] == "members", "nothing published"
+    assert p["slug"] != S["project"]["slug"] and p["kind"] == "webapp"
+    assert marker in ok(cs.get(f"{STUDIO}/api/projects/{cid}/files/web/src/App.tsx"))["content"]
+    files = {f["path"] for f in ok(cs.get(f"{STUDIO}/api/projects/{cid}/files"))["files"]}
+    assert "web/public/E2E-logo.png" in files
+    hist = ok(cs.get(f"{STUDIO}/api/projects/{cid}/history"))["commits"]
+    assert [c["message"] for c in hist] == [f"Kopi af {source_title}"], hist
+    assert ok(cs.get(f"{STUDIO}/api/projects/{cid}/threads")) == [], "no chat history"
+    url = ok(cs.post(f"{STUDIO}/api/projects/{cid}/preview-session", json={}))["url"]
+    pv = client()
+    origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+    r = follow(pv, pv.get(url))
+    if r.status_code != 200:  # the restarted editor's Vite may still be starting
+        r = wait_for(lambda: (x := pv.get(origin + "/")).status_code == 200 and x, 90, "the copy's preview")
+    assert '<div id="root">' in r.text
+    assert marker in pv.get(f"{origin}/src/App.tsx").text
+    # Members come from Miira for the new file: Mette alone, none of the class.
+    assert ok(pv.get(f"{origin}/api/hej"))["bruger"]["role"] == "owner"
+
+    if PODMAN_SOCK:
+        copy_db, orig_db = f"vibe-dev-{cid}", f"vibe-dev-{fid}"
+        assert sql(copy_db, "SELECT count(*) FROM e2e_svar") == [[0]], "the table, without its rows"
+        names = [n for (n,) in sql(copy_db, "SELECT name FROM members")]
+        assert STUDENT_NAME not in names, names
+        # Changes and deletions on either side stay there.
+        sql(copy_db, "INSERT INTO e2e_svar (elev, svar) VALUES ('Kopi', 'kun i kopien')")
+        assert sql(orig_db, "SELECT count(*) FROM e2e_svar") == [[1]]
+        sql(orig_db, "DELETE FROM e2e_svar")
+        assert sql(copy_db, "SELECT svar FROM e2e_svar") == [["kun i kopien"]]
+
+    # The copy's AI works on its own code; the original keeps its own.
+    t = ok(cs.post(f"{STUDIO}/api/projects/{cid}/threads", json={"title": "Kopi"}), 201)
+    other = f"E2E-ANDEN-{uuid.uuid4().hex[:8]}"
+    run_turn(cs, t["id"], f"Skriv {other} som overskrift i App.tsx")
+    wait_commit(cs, cid, t["id"])
+    assert other in ok(cs.get(f"{STUDIO}/api/projects/{cid}/files/web/src/App.tsx"))["content"]
+    src = ok(st.get(f"{STUDIO}/api/projects/{fid}/files/web/src/App.tsx"))["content"]
+    assert marker in src and other not in src
+    assert all(c["sha"] != hist[0]["sha"] for c in ok(st.get(f"{STUDIO}/api/projects/{fid}/history"))["commits"])

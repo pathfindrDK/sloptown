@@ -143,6 +143,10 @@ the expected behaviour and the steps to get it running.
 
 How:
 
+- The page's `<title>` (the browser tab) is the project's name: the platform writes it
+  whenever the teacher names or renames the project. Keep the `<title>` element when
+  you replace the placeholder page, and don't change its text unless the teacher asks
+  (once you do, the platform stops updating it).
 - Plain static files: `index.html`, `miira-tokens.css` (below), and if needed `style.css`,
   `script.js`, `data.js` and an `assets/` folder, with relative links (`style.css`, not
   `/style.css`). No build step, no frameworks to install, no CDNs or other hosts.
@@ -199,7 +203,7 @@ app = setup(FastAPI())          # required: mounts /_vibe/* routes for the front
 | `optional_user` | Dependency → `User` or `None`. The teacher can make the published app **public** (anyone with the link, no login): visitors then have no identity. Use it for routes everyone may use, and never show members' data to `None`. |
 | `require_role("owner" \| "editor" \| "viewer")` | Dependency → `User`, 403 if the role is lower (`owner > editor > viewer`) |
 | `user.has_role("editor")` | Bool check |
-| `await members.list()` | Everyone with access → `[Member(id, name, role, classes, avatarHue)]`, students from shared classes included |
+| `await members.list()` | Everyone with access → `[Member(id, name, role, classes, avatarHue)]`, students from shared classes included. When the teacher lets **everyone with a Miira login** open the app (any school), a `current_user` may be a `viewer` who is not in this list: look people up by `user.id` and keep `user.name`, never assume every user is a member |
 | `await members.get(id)` | One member or `None` |
 | `await members.sync()` | Upserts a `members(id, name, role, classes, avatar_hue, active, synced_at)` table in SQLite; members who lost access get `active = 0` |
 | `@on_members_changed` | Decorator for `async def f(version)`; runs when sharing changes in Miira |

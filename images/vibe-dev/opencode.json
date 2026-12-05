@@ -73,6 +73,9 @@
   "permission": {
     "edit": "allow",
     "bash": "allow",
+    "read": "allow",
+    "external_directory": "allow",
+    "doom_loop": "allow",
     "webfetch": "deny",
     "websearch": "deny"
   }

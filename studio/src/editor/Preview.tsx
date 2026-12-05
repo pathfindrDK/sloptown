@@ -120,7 +120,8 @@ export function Preview({ project, reloadSignal, staticSite = false, empty, buil
     return () => clearTimeout(id);
   }, [empty, building, buildStartedAt]);
 
-  // One-time session URL sets the preview cookie (and view-as) on the preview host.
+  // One-time session URL sets the preview cookie (and view-as) on the preview host;
+  // again when the owner gives the Vibe a new address (a new preview host).
   useEffect(() => {
     let live = true;
     setFailed(false);
@@ -131,7 +132,7 @@ export function Preview({ project, reloadSignal, staticSite = false, empty, buil
     return () => {
       live = false;
     };
-  }, [project.id, viewAs]);
+  }, [project.id, viewAs, project.previewUrl]);
 
   const previewOrigin = useMemo(() => {
     try {

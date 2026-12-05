@@ -34,7 +34,12 @@ async def get_db() -> AsyncIterator[AsyncSession]:
 ADDED_COLUMNS = [
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS kind varchar NOT NULL DEFAULT 'webapp'",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS public boolean NOT NULL DEFAULT false",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS app_access varchar NOT NULL DEFAULT 'members'",
+    # Apps made public before app_access existed (or by a rolled-back control plane).
+    "UPDATE projects SET app_access = 'public' WHERE public AND app_access <> 'public'",
+    "UPDATE projects SET app_access = 'members' WHERE NOT public AND app_access = 'public'",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS description varchar NOT NULL DEFAULT ''",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS title_state varchar NOT NULL DEFAULT 'set'",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS queue_paused boolean NOT NULL DEFAULT false",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS style varchar",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS palette varchar",

@@ -139,12 +139,13 @@ launch token) **or** `Authorization: Bearer <session token>`. Errors:
 | Method | Path | |
 |---|---|---|
 | GET | `/api/projects` | projects the user owns or has been shared (cached members) |
-| POST | `/api/projects` | `{ fileId, title?, kind?: "webapp"\|"scratch", style?, palette? }` → `Project` (roles `laerer`, `admin`, `system-admin` (`403 teachers_only` otherwise), terms accepted; claims from warm pool; a webapp gets its design with agentd `POST /design { style, palette, starter: true }`: `style` defaults to `"miira"`, `palette` to a random one; `scratch` converts the claimed container with agentd `/reset-scratch` and ignores style/palette; either leaves the project in `status: "error"` if it fails. Unknown ids: `400 bad_style` / `bad_palette`, before anything is claimed) |
+| POST | `/api/projects` | `{ fileId, title?, kind?: "webapp"\|"scratch", style?, palette? }` → `Project` (no `title`, or a blank one: "Ny Vibe" with `titleState: "default"`, which the AI names after the first turn (see Naming below); a given title is `"set"`; roles `laerer`, `admin`, `system-admin` (`403 teachers_only` otherwise), terms accepted; claims from warm pool; a webapp gets its design with agentd `POST /design { style, palette, starter: true }`: `style` defaults to `"miira"`, `palette` to a random one; `scratch` converts the claimed container with agentd `/reset-scratch` and ignores style/palette; either leaves the project in `status: "error"` if it fails. Unknown ids: `400 bad_style` / `bad_palette`, before anything is claimed) |
 | GET | `/api/projects/{pid}` | `Project` plus `publishPending: boolean` (a pre-publish fix turn is queued or running). The owner (per launch `file_role`) of a Vibe with no project yet gets `404 { error: "not_started", canStart: true }`: the studio asks webapp or "fra bunden" and POSTs. `403 { error: "terms_required" }` comes first if that owner has not accepted the current terms (the studio shows the terms modal and retries) |
-| PATCH | `/api/projects/{pid}` | `{ title?, description?, public?, style?, palette? }` → `Project` (editor+; `public` owner only). A changed `style`/`palette` (webapp only, else `409 not_a_webapp`) goes through agentd `POST /design`, which commits the design files as the platform; `409 turn_running` while an AI turn runs; audit `project.design { from, to, commit }`; SSE `files.changed`. A new style changes only `DESIGN.md` and `design.css`: the studio then sends the AI a chat message to rebuild the UI, a normal budgeted turn |
+| PATCH | `/api/projects/{pid}` | `{ title?, description?, access?, public?, style?, palette? }` → `Project` (editor+; `access`/`public` owner only, `403 owner_only`). `access` is who opens the published app, narrow to wide: `"members"` (the people Miira lists), `"miira"` (anyone signed in with Miira, any school: see App access below), `"public"` (anyone, no login). `public` is the older two-way switch (`true` = `"public"`, `false` = `"members"`); `access` wins when both come. A change is audited `project.visibility { from, access, public }`. A `title` makes `titleState: "set"` (the AI never renames it again) and is audited `project.rename { from, to }` when it changed; the slug stays (`slugMatchesTitle` turns false). A changed `style`/`palette` (webapp only, else `409 not_a_webapp`) goes through agentd `POST /design`, which commits the design files as the platform; `409 turn_running` while an AI turn runs; audit `project.design { from, to, commit }`; SSE `files.changed`. A new style changes only `DESIGN.md` and `design.css`: the studio then sends the AI a chat message to rebuild the UI, a normal budgeted turn |
 | GET | `/api/design` | the catalog of design systems and palettes, `template-design/catalog.json` verbatim: `{ styles: [{ id, name: {da,en}, description: {da,en}, package? }], palettes: [{ id, name: {da,en}, light: Colours, dark: Colours }] }`, `Colours = { primary, onPrimary, bg, surface, text, muted, border }` (hex) |
 | POST | `/api/projects/{pid}/publish` | `{ sha }` → `200 { publishedSha, url }`, or `202 { status: "fixing", turnId, threadId, attempt, findings }` when the pre-publish check found something (see Publish below). `409 publish_pending` while a fix turn is under way |
 | POST | `/api/projects/{pid}/unpublish` | |
+| POST | `/api/projects/{pid}/slug` | → `Project` (owner only, `403` otherwise). A new slug from the current title (`make_slug`: the same lookalike rule and random suffix as at create), so `<slug>` and `preview-<slug>` move. `409 slug_matches` when the slug already matches the title, `409 publish_pending` during a pre-publish fix. Audit `project.slug { from, to, published }`; SSE `project.updated { slug, slugMatchesTitle, previewUrl, appUrl }`. The old hosts stop answering at once (`forward_auth` and `/edge/tls-ask` 404, no redirect): the studio's confirmation says the old link stops working. Nothing else moves: containers are addressed by project id, host cookies are host-only (the new host signs people in again via `/auth/app-login`), the new host's certificate comes on demand, and Miira opens the app through `app-session`, which uses the new host |
 | GET | `/api/projects/{pid}/budget` | `BudgetStatus` for the caller's build bucket and the project's app bucket |
 | POST | `/api/projects/{pid}/preview-session` | `{ viewAs?: "owner"\|"editor"\|"viewer" }` → `{ url }` one-time URL that sets the preview cookie on the preview host; with `viewAs` the URL carries `&viewAs=` so `/edge/session` also sets `vibe_view_as` |
 | POST | `/api/projects/{pid}/app-session` | → `{ url }` one-time URL that sets the app cookie on the app host |
@@ -167,10 +168,16 @@ root shows that page. The studio adds the preview tab only then.
 ```ts
 type Project = {
   id: string; title: string; kind: "webapp" | "scratch"; slug: string; ownerSub: string;
+  // Who gave the title: "default" (nobody: the AI names it after the first turn), "ai"
+  // (the AI; the studio mirrors it to Miira with drive:title, then PATCHes it to "set"),
+  // "set" (a person). slugMatchesTitle: the slug was made from the current title; it never
+  // follows a new title by itself (POST /api/projects/{pid}/slug).
+  titleState: "default" | "ai" | "set"; slugMatchesTitle: boolean;
   myRole: "owner" | "editor" | "viewer";
   status: "starting" | "ready" | "stopped" | "error";
   previewUrl: string | null; appUrl: string | null; publishedSha: string | null;
-  public: boolean; description: string;
+  // Who opens the published app ("App access" below); public = access === "public".
+  access: "members" | "miira" | "public"; public: boolean; description: string;
   // Design system and palette ids from GET /api/design. null: a scratch project, or a
   // webapp from before design systems (Miira look, no palette until one is picked).
   style: string | null; palette: string | null;
@@ -181,6 +188,22 @@ type BucketStatus = { usedTokens: number; nerfLimitTokens: number | null;
   hardLimitTokens: number | null; state: BudgetState; resetsAt: string };
 type BudgetStatus = { enabled: boolean; build: BucketStatus; app: BucketStatus };
 ```
+
+### App access
+
+`Project.access` (column `projects.app_access`, kept in step with the older `public`
+column so a rolled-back control plane reads the same answer) decides what the edge's
+`forward_auth` on `<slug>.APPS` does with a visitor:
+
+| access | No host cookie | Signed in, in Miira's member list | Signed in, not a member |
+|---|---|---|---|
+| `members` | 302 to `/auth/app-login` | identity headers from the member row | `403` (and `app-login` answers `403`) |
+| `miira` | 302 to `/auth/app-login` | identity headers from the member row | `viewer`, `X-Vibe-User` = `local_member_id(project, sub)`, `X-Vibe-Name` = the name from their own Miira login, no classes |
+| `public` | 200, no identity headers | identity headers from the member row | 200, no identity headers |
+
+"Signed in" is a SlopTown session from Miira's OIDC (any school, any Miira role). A
+`miira` guest is not in `members.list()`; the preview host stays editors only for every
+tier. Switching back to `members` shuts guests out on their next request.
 
 ### Threads and chat (proxied to `opencode serve` in `vibe-dev-<pid>`)
 
@@ -203,6 +226,7 @@ type Part =
   | { type: "tool"; tool: string; title: string; status: "running" | "done" | "error";
       input?: unknown; output?: string }
   | { type: "image"; mime: string; url: string }
+  | { type: "reasoning"; text: string; status: "running" | "done" }  // visible thinking, if the provider sends any
   | { type: "upload"; name: string; fileCount: number;     // a file attached in the chat
       public?: string };  // its path in the app's public library, e.g. "web/public/kort.png"
 type Message = { id: string; threadId: string; role: "user" | "assistant";
@@ -214,13 +238,34 @@ is queued (one queued turn per project; a second one gets
 `409 { error: "queue_full" }`). Turns are refused with
 `429 { error: "budget_blocked", retryAt }` when the build budget is exhausted.
 
+Naming. A Vibe started without a name gets one from the AI once: when its first turn
+ends `done` (not a pre-publish fix turn) while `titleState` is `"default"`, the control
+plane (`naming.py`) sends the teacher's prompt to the egress `POST /v1/chat/completions`
+with the project's dev token and `SLOPTOWN_AGENT_SMALL_MODEL` (metered on the build
+budget like the agent; refused when it is used up), cleans the answer (one line, ≤ 60
+characters) and, re-checking `"default"` under a row lock, sets it with `titleState: "ai"`:
+audit `project.rename { from, to, by: "ai" }` (`actor_kind: system`), SSE
+`project.updated`. Any failure leaves "Ny Vibe" and the next finished turn tries again.
+The slug stays. An editor open inside Miira then sends `drive:title` and PATCHes the same
+title (→ `"set"`); standalone, that waits for the next open in Miira.
+
+Page title. The app's browser tab follows the Vibe's title (`naming.sync_page_title`,
+agentd `POST /title`, never while `titleState` is `"default"`): after a create with a
+title, after a PATCH of the title (unless a turn runs), at the end of every turn (after
+the naming; so a rename during a turn, or an older Vibe still showing "Min Vibe", is
+caught up), before a fix turn's release, and before every publish. When that commit
+sits on the version being published, the publish takes the new commit instead, so an
+app published with "Min Vibe" gets its name on its next publish. An agentd without the
+route (`404`, an editor not yet rolled to the new image) or any failure leaves the page.
+
 Project SSE stream `GET /api/projects/{pid}/events` (`text/event-stream`),
 events are `event: <name>\ndata: <json>`:
 
 | event | data |
 |---|---|
 | `turn.started` | `{ threadId, turnId }` |
-| `message.part` | `{ threadId, messageId, index, part: Part }` (upsert by index) |
+| `turn.activity` | `{ threadId, turnId, state: "thinking" \| "writing" \| "tool" \| "retrying", attempt?, message?, retryAt? }`: what the running turn is doing, sent when that changes. `thinking`: waiting on the model (a new step, hidden reasoning, after a tool); `writing`: its reply streams; `tool`: a tool runs; `retrying`: the model call failed and OpenCode retries (`attempt`, provider `message` ≤ 300 chars, `retryAt` ISO or null). The studio's status line shows it with a timer |
+| `message.part` | `{ threadId, messageId, index, part: Part }` (upsert by index). A text or reasoning part is re-sent with its whole text as it grows (OpenCode's `message.part.delta`, at most every 250 ms per part), so a reply streams. Reasoning without text is never sent; its index is taken on its first words |
 | `message.created` | `Message` |
 | `turn.finished` | `{ threadId, turnId, commitSha \| null, changedFiles: string[], status: "done" \| "stopped" \| "error" }` |
 | `turn.queued` | `{ threadId, turnId }` |
@@ -229,6 +274,7 @@ events are `event: <name>\ndata: <json>`:
 | `thread.updated` | `Thread` |
 | `publish.checking` | `{ status: "fixing", turnId, threadId, attempt, findings: Finding[] }`: a pre-publish fix turn was submitted |
 | `project.published` | `{ publishedSha \| null, url \| null }` (null after unpublish) |
+| `project.updated` | the `Project` fields that changed outside the request: `{ title, titleState: "ai", slugMatchesTitle }` when the AI named the Vibe, `{ slug, slugMatchesTitle, previewUrl, appUrl }` after `POST slug` |
 | `publish.failed` | an error body `{ error, message, ... }` for a publish that ended after its request: `check_failed { findings }`, `check_stopped`, `build_failed { log }`, `locked_files_changed { paths }`, `budget_blocked { retryAt }`, `internal` |
 | `ping` | `{}` every 15 s |
 
@@ -284,6 +330,13 @@ Without `starter`, the agent's code is untouched, except that a Vibe with no
 design yet gets `./palette.css` and `./design.css` imported in `main.tsx`. `400`
 for ids the catalog doesn't know, `409` in a scratch project. `/export` then also
 checks the three design files against the marker's style and palette.
+`POST /title { title }` → `{ changed: false, reason: "no_page" | "no_title" | "same" | "custom", sha: null }`
+or `{ changed: true, path, parent, ...Commit }`: puts the Vibe's title in the page's
+`<title>` (`web/index.html`; `index.html` in a scratch project) and commits only that
+file as the platform ("Titel: …", trailers `Vibe-Author: SlopTown` and `Vibe-Title`),
+but only while the page's title is a template's ("Min Vibe", "Mit projekt") or one a
+`Vibe-Title` trailer recorded; any other was chosen by the agent or the teacher and
+stays (`custom`). `parent` is the commit it was made on.
 `POST /uploads?name=` (raw body ≤ 25 MB) → `{ id, name, kind, dir, bytes, fileCount, files }`:
 stores a chat attachment in `.uploads/<id>/` (hidden from `/files`, git-excluded via
 `.git/info/exclude`, so never committed, exported or published); a `.zip` is unpacked
@@ -301,6 +354,29 @@ project; `public` is that workspace path, or `null`. The name is made URL-safe
 gets `-2`, `-3`, …, the same bytes reuse the file. The copy is an ordinary project file
 (listed, committed with the turn, published); a public folder that resolves outside the
 workspace or can't be written gives `null`. Repeat calls return the stored result.
+Copies ("Lav en kopi", `docs/miira-integration.md` §9):
+`GET /clone/source` → `{ sha, kind, platformTitles, databases: [{ name, userVersion,
+applicationId, schema: [{ type, name, table, sql }] }] }`: HEAD, the kind, the titles
+`Vibe-Title` trailers recorded, and every SQLite database at the top of `.data/` (by its
+header; `-wal`/`-shm` skipped) as its `sqlite_master` SQL (no `sqlite_*` objects, no rows)
+plus `user_version` and `application_id`, read in one transaction; `409` with no commit.
+`POST /export { sha, check: false }` skips the platform-file check (the copy gets its own).
+`POST /clone/databases { databases }` → `{ databases: [{ name, objects }] }`: empties `.data/`
+and creates each database (tables, then indexes, views, triggers; an object a virtual table
+already made is skipped) with its pragmas, written beside and renamed into place; `422` for
+SQL SQLite refuses or a bad name, `409` once anything but the platform has committed.
+`POST /clone/files?sourceSha=&message=&title=…&pageTitle=` (raw tar body, ≤
+`VIBE_CLONE_MAX_BYTES`, default 2 GiB, else `413`) → `Commit`: only in a workspace nobody
+but the platform has committed to (`409`), the tar is spooled to `.uploads/` and read in full
+before anything changes (`422` for a broken one), tracked files are removed (hidden paths
+stay), the members extracted with tarfile's `data` filter (no absolute paths, `..`, links
+out, devices) minus hidden paths and `.env`/`.env.*` (not `.env.example`/`.sample`/`.template`),
+platform files rewritten from this image, `pageTitle` put in the page's `<title>` when it
+holds the template's or one of the `title` values, and a new history with one commit
+`message` (trailers `Vibe-Author: SlopTown`, `Vibe-Copy-Of: <sourceSha>`, `Vibe-Title` for
+each platform title). A commit with `Vibe-Copy-Of` counts as work, so `/reset-scratch`,
+`/design { starter }` and the clone routes refuse afterwards. Repeating with the same
+`sourceSha` returns that commit.
 `GET /events` (SSE `files.changed`), `GET /health`.
 
 ### Edge endpoints
@@ -311,7 +387,7 @@ workspace or can't be written gives `null`. Repeat calls return the stored resul
 | GET | `/edge/auth/preview` | same for preview hosts; owner/editor only; upstream is `vibe-dev-<pid>:5173` |
 | GET | `/auth/app-login?project=&kind=app\|preview&next=` | studio host: needs a studio session (else → `/auth/login`; inside a frame, `Sec-Fetch-Dest: iframe`, instead `401` + a page with an "Åbn appen i et nyt faneblad" link, because the OIDC flow cookie is `SameSite=Lax` and never survives a cross-site frame: the callback would answer `login_expired`), checks the role, mints a one-time code and 302s to `<host>/_vibe/session?code=&next=`. `forward_auth` redirects here when the host cookie is missing |
 | GET | `/edge/session?code=&next=&viewAs=` | served on app/preview hosts via edge; sets host-only cookie `vibe_app` / `vibe_preview` (`Secure; HttpOnly; SameSite=None; Partitioned`); on preview hosts `viewAs` (bound to the code, not trusted from the query alone) sets `vibe_view_as` the same way |
-| GET | `/edge/tls-ask?domain=` | Caddy on-demand TLS check (`TLS_MODE=acme` only; unused with the wildcard certificate): 200 if `domain` is `<slug>.APPS` or `preview-<slug>.APPS` of an existing project, the studio or a Miira host, or the same under an old name (`SLOPTOWN_LEGACY_APPS_DOMAINS`, `SLOPTOWN_LEGACY_STUDIO_HOSTS`: the edge only redirects those, but their certificates must renew), else 404 |
+| GET | `/edge/tls-ask?domain=` | Caddy on-demand TLS check (`TLS_MODE=acme` only; unused with the wildcard certificate): 200 if `domain` is `<slug>.APPS` or `preview-<slug>.APPS` of an existing project, the studio or a Miira host, or the same under an old name (`SLOPTOWN_LEGACY_APPS_DOMAINS`, `SLOPTOWN_LEGACY_STUDIO_HOSTS`: the edge only redirects those, but their certificates must renew), else 404 (also a Vibe's slug from before `POST /api/projects/{pid}/slug`) |
 
 The edge passes the original host in `X-Forwarded-Host`. It strips
 `Connection`, `Upgrade` and `Sec-WebSocket-*` from the `forward_auth`
@@ -464,6 +540,41 @@ On preview hosts (`preview-*`, framed), `@miira/vibe`'s `VibeProvider` posts
 preview with a loading overlay until `vibe:ready`, the first `vibe:error`, or 4 s
 after the iframe's `load` (apps whose editor still runs an older SDK).
 
+### Clone API (`/miira/v1/*`, Miira's backend → control plane)
+
+The wire contract is `docs/miira-integration.md` §9 (`POST /miira/v1/projects/{source}/clone`,
+`GET /miira/v1/projects/{target}/clone`, `DELETE /miira/v1/projects/{target}`, RS256 token with
+`aud=sloptown-clone`, ≤ 60 s, single-use `jti` stored as `launch_jti` `clone:<jti>`). Routed by
+the edge from the studio host, never gated, no IP allowlist. Inside SlopTown (`clones.py`):
+
+1. `POST` writes a `clone_jobs` row (`pending`; a `users` row for an unknown `sub`, role
+   `laerer` until their first login) and starts a background task.
+2. Under the source's turn lock, source agentd `GET /clone/source` → `{ sha, kind,
+   platformTitles, databases }`. A source editor on an image without that route (404, no
+   running turn) is replaced first (`replace_dev`, audit `project.editor_replaced`).
+3. A warm-pool slot is claimed for the target: a `projects` row with `status="cloning"`
+   (`require_project` and `GET /api/projects` treat it as absent), owner = the token's `sub`,
+   title = `name` (`title_state="set"`), the source's `kind`, `style`, `palette`,
+   `description`; nothing else (no `published_sha`, `app_access="members"`, new slug and tokens).
+4. Target agentd: `/reset-scratch` (scratch) or `/design { style, palette }` (webapp with a
+   design), then `POST /clone/databases`, then `POST /clone/files` with the source's
+   `POST /export { sha, check: false }` streamed through, counted against
+   `SLOPTOWN_CLONE_MAX_MB` (default 2048 → `too_large`).
+5. The target's `vibe-dev` is stopped and started (the app's server must open the new,
+   empty database), and `GET /health` must report the copy's commit as `head`.
+6. One transaction: project `ready`, job `ready`, audit `project.clone`.
+
+Failures: the target's containers, volume, network and rows go (`orchestrator.remove_project`),
+the job is `failed` with `error` (`source_not_found`, `too_large`, `storage_failed` for the
+claim, a target agentd 5xx or an unhealthy editor, `internal` otherwise), audit
+`project.clone.failed`. `SLOPTOWN_CLONE_TIMEOUT_SECONDS` (1800) bounds a job. At start-up
+`clones.recover()` restarts `pending` jobs from the beginning (attempt counter, at most 3).
+`DELETE` cancels a running task and removes target and job (audit `project.clone.delete`).
+`clones.cleanup_loop` runs hourly: jobs older than `SLOPTOWN_CLONE_ORPHAN_HOURS` (24) that are
+`ready` and not yet confirmed are checked with the members API: 404 removes the copy and its
+job (audit `project.clone.expired`), 200 sets `confirmed_at` (never checked again); old
+`failed` rows are deleted. Logs carry `source`, `target`, `org`, `sub`, never content.
+
 ### Internal webhook relay
 
 `POST /hooks/miira/access-changed` (see Miira contract) → invalidates cache,
@@ -472,7 +583,7 @@ publishes `members.changed` to subscribers of `/platform/members/events`.
 ## Database (Postgres) — main tables
 
 `users(sub pk, name, email, role, org_id, terms_version, terms_accepted_at, last_seen_at)`
-`projects(id pk, title, slug unique, owner_sub, container_name, volume_name, network_name, image_tag, status, dev_token_hash, runtime_token_hash, published_sha, published_at, active_turn_sub, created_at, updated_at)`
+`projects(id pk, title, title_state: default|ai|set, slug unique, owner_sub, container_name, volume_name, network_name, image_tag, status: starting|ready|stopped|error|cloning, dev_token_hash, runtime_token_hash, published_sha, published_at, active_turn_sub, created_at, updated_at)`
 `pool_slots(id pk, container_name, volume_name, network_name, image_tag, state: creating|ready|claimed|discarding, created_at)`
 `threads(id pk, project_id, opencode_session_id, title, owner_sub, archived, created_at)`
 `turns(id pk, project_id, thread_id, author_sub, status: queued|running|done|stopped|error, queued_at, commit_sha, started_at, finished_at, publish_attempt int null)` (`publish_attempt`: set on pre-publish fix turns)
@@ -481,5 +592,6 @@ publishes `members.changed` to subscribers of `/platform/members/events`.
 `budget_settings(id=1, payload jsonb, updated_at, updated_by)`
 `budget_overrides(id, subject, subject_id, bucket, week_start, reset_at, extra_tokens, created_by, created_at)`
 `audit_log(id, ts, actor_sub, actor_kind: user|admin|system, action, project_id, details jsonb, ip)`
-`launch_jti(jti pk, exp)`
+`launch_jti(jti pk, exp)` (also admin `admin:<jti>` and clone `clone:<jti>` tokens)
+`clone_jobs(target_id pk, source_id, org_id, sub, name, status: pending|ready|failed, error, source_sha, attempts, created_at, finished_at, confirmed_at)`: one per copy Miira asked for; it marks a project as a copy (DELETE, clean-up) for as long as the copy exists
 `sessions(id pk, token_hash, sub, created_at, expires_at, partitioned)`

@@ -2,6 +2,7 @@
 import { SseParser } from "./sse";
 import {
   ApiError,
+  type AppAccess,
   type BudgetStatus,
   type Commit,
   type DesignCatalog,
@@ -115,8 +116,10 @@ export const api = {
   design: () => req<DesignCatalog>("GET", "/api/design"),
   getProject: (pid: string) => req<Project>("GET", `/api/projects/${enc(pid)}`),
   renameProject: (pid: string, title: string) => req<Project>("PATCH", `/api/projects/${enc(pid)}`, { title }),
-  updateProject: (pid: string, patch: { description?: string; public?: boolean; style?: string; palette?: string }) =>
+  updateProject: (pid: string, patch: { description?: string; access?: AppAccess; style?: string; palette?: string }) =>
     req<Project>("PATCH", `/api/projects/${enc(pid)}`, patch),
+  /** Owner only: a new host name from the current title; the old app link stops working. */
+  updateSlug: (pid: string) => req<Project>("POST", `/api/projects/${enc(pid)}/slug`),
   publish: (pid: string, sha: string) =>
     req<Published | PublishFixing>("POST", `/api/projects/${enc(pid)}/publish`, { sha }),
   unpublish: (pid: string) => req<void>("POST", `/api/projects/${enc(pid)}/unpublish`),

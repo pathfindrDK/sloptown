@@ -31,7 +31,7 @@ from .config import get_settings
 from .containers import RUNTIME_PORT, VITE_PORT
 from .errors import ApiError
 from .members import MembersUnavailable, get_members, member_by_sub
-from .models import EdgeCode, HostSession, Project
+from .models import EdgeCode, HostSession, Project, User
 from .orchestrator import OrchestratorError, get_orchestrator, runtime_container_name
 from .projects import host_url, mint_edge_code
 from .tokens import edge_secret_for, hash_token, random_token
@@ -98,6 +98,12 @@ async def _host_session_sub(db: Db, request: Request, project: Project, kind: st
     return hs.sub
 
 
+async def _user_name(db: Db, sub: str) -> str:
+    """The name from the user's own Miira login, for someone missing from the member list."""
+    user = await db.get(User, sub)
+    return user.name if user else ""
+
+
 def _login_redirect(project: Project, kind: str, request: Request) -> Response:
     s = get_settings()
     q = urlencode({"project": project.id, "kind": kind, "next": urlparse(_original_url(request)).path or "/"})
@@ -129,9 +135,13 @@ async def _forward_auth(request: Request, db: Db, kind: str) -> Response:
         raise ApiError(404, "not_published", "Vibe er ikke udgivet")
     sub = await _host_session_sub(db, request, project, kind)
     role = await role_for_sub(db, project, sub) if sub else None
+    # "Alle med et Miira-login": anyone signed in with Miira, from any school, uses the app
+    # as a viewer. They are not in Miira's member list, so they get a local id below.
+    if kind == "app" and role is None and sub and project.app_access == "miira":
+        role = "viewer"
     # A public app lets everyone in. Without a member session the app gets no X-Vibe-User,
     # so the SDK's current_user answers 401 and optional_user None: nobody is anyone.
-    if kind == "app" and project.public and role is None:
+    if kind == "app" and project.app_access == "public" and role is None:
         return Response(
             status_code=200,
             headers={"X-Vibe-Edge-Secret": edge_secret_for(project.token_seed or ""), "X-Vibe-Upstream": await _app_upstream(project)},
@@ -147,7 +157,7 @@ async def _forward_auth(request: Request, db: Db, kind: str) -> Response:
     except MembersUnavailable:
         pass
     member_id = member["id"] if member else local_member_id(project.id, sub)
-    name = member["name"] if member else ""
+    name = member["name"] if member else await _user_name(db, sub)
     classes = list(member.get("classes") or []) if member else []
 
     if kind == "preview" and get_settings().dev_mode:
@@ -248,6 +258,8 @@ async def app_login(request: Request, db: Db, project: str, kind: str = "app", n
     if p is None:
         raise ApiError(404, "not_found", "Vibe findes ikke")
     role = await role_for(db, principal, p)
+    if role is None and kind == "app" and p.app_access == "miira":
+        role = "viewer"  # any Miira login may open this app (see _forward_auth)
     if role is None or (kind == "preview" and ROLE_RANK[role] < ROLE_RANK["editor"]):
         raise ApiError(403, "forbidden", "Du har ikke adgang til denne Vibe")
     code = await mint_edge_code(db, p, principal.sub, kind)

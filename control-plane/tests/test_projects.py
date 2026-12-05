@@ -279,6 +279,38 @@ async def test_refill_discards_slots_when_the_apps_domain_changes(env, monkeypat
     assert after and not (before & after)
 
 
+async def test_title_state_and_slug_match(env):
+    """A Vibe made without a name waits for the AI's ("default"); a typed name, or any
+    PATCH of the title, is the teacher's ("set"). The slug never follows the title."""
+    from sqlalchemy import select
+
+    from sloptown.models import AuditLog
+
+    h = await env.user("s-t")
+    p = await env.project("ts1", "s-t", h, title="Brøkquiz")
+    assert p["titleState"] == "set" and p["slugMatchesTitle"] is True
+    env.miira.share("ts2", "s-t", "owner")
+    p = (await env.client.post("/api/projects", json={"fileId": "ts2", "title": "  "}, headers=h)).json()
+    assert p["title"] == "Ny Vibe" and p["titleState"] == "default" and p["slug"].startswith("ny-vibe-")
+
+    # The studio confirms an AI title it mirrored to Miira: same title, no rename row.
+    r = await env.client.patch("/api/projects/ts2", json={"title": "Ny Vibe"}, headers=h)
+    assert r.json()["titleState"] == "set"
+    r = await env.client.patch("/api/projects/ts2", json={"title": "Ugeplan"}, headers=h)
+    assert r.json()["slug"] == p["slug"] and r.json()["slugMatchesTitle"] is False
+    renames = (await env.db.execute(select(AuditLog.details).where(AuditLog.action == "project.rename"))).scalars().all()
+    assert renames == [{"from": "Ny Vibe", "to": "Ugeplan"}]
+
+
+async def test_slug_matches_title():
+    from sloptown.models import Project
+    from sloptown.projects import make_slug, slug_matches_title
+
+    assert slug_matches_title(Project(title="Brøkquiz 7.A", slug=make_slug("Brøkquiz 7.A")))
+    assert slug_matches_title(Project(title="Log ind her", slug="vibe-1a2b3c"))  # misleading words stay "vibe"
+    assert not slug_matches_title(Project(title="Ugeplan", slug="ny-vibe-1a2b3c"))
+
+
 async def test_slug_avoids_sign_in_lookalikes():
     from sloptown.projects import make_slug
 
@@ -500,3 +532,49 @@ async def test_scratch_project_without_a_page_is_not_published(env):
     r = await env.client.post("/api/projects/fn/publish", json={"sha": "e" * 7}, headers=h)
     assert r.status_code == 422 and r.json()["error"] == "no_page"
     assert "fn" not in env.orch.published
+
+
+async def test_the_page_title_follows_the_vibe_title(env):
+    """agentd POST /title on create (a typed name), on rename (unless a turn runs), and
+    before publishing: an app published when its tab said "Min Vibe" gets its name, and
+    publishing the newest version publishes the title commit on top of it."""
+    import json
+
+    import httpx
+
+    title = env.mock.routes["agentd-title"]
+    h = await env.user("s-t")
+    await env.project("pt1", "s-t", h, title="Lydspor")
+    assert json.loads(title.calls.last.request.content) == {"title": "Lydspor"}
+    env.miira.share("pt2", "s-t", "owner")
+    n = title.call_count
+    await env.client.post("/api/projects", json={"fileId": "pt2"}, headers=h)
+    assert title.call_count == n  # "Ny Vibe" waits for the AI's name
+
+    await env.client.patch("/api/projects/pt1", json={"title": "Lydspor 2"}, headers=h)
+    assert json.loads(title.calls.last.request.content) == {"title": "Lydspor 2"}
+
+    from sloptown.threads import turns
+
+    turns._running["pt1"] = "busy"  # a turn's end does it instead
+    n = title.call_count
+    await env.client.patch("/api/projects/pt1", json={"title": "Lydspor 3"}, headers=h)
+    assert title.call_count == n
+    turns._running.pop("pt1")
+
+    title.side_effect = None
+    title.return_value = httpx.Response(200, json={
+        "changed": True, "path": "web/index.html", "parent": "a" * 40, "sha": "b" * 40, "files": ["web/index.html"]})
+    export = env.mock.post(f"{dev_base('pt1', 4097)}/export").mock(
+        side_effect=lambda req: httpx.Response(200, content=b"T", headers={"x-vibe-sha": json.loads(req.content)["sha"]}))
+    r = await env.client.post("/api/projects/pt1/publish", json={"sha": "aaaaaaa"}, headers=h)
+    assert r.json()["publishedSha"] == "b" * 40
+    assert json.loads(export.calls.last.request.content) == {"sha": "b" * 40}
+    assert {"paths": ["web/index.html"]} in env.events("files.changed")
+    # An older version is published as it is; the title commit only lands on top.
+    r = await env.client.post("/api/projects/pt1/publish", json={"sha": "c" * 7}, headers=h)
+    assert r.json()["publishedSha"] == "c" * 7
+
+    # An agentd from before /title: nothing breaks.
+    title.return_value = httpx.Response(404, json={"detail": "Not Found"})
+    assert (await env.client.post("/api/projects/pt1/publish", json={"sha": "d" * 7}, headers=h)).status_code == 200

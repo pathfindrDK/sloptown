@@ -157,8 +157,10 @@ function makeProject(pid: string, title: string, seeded: boolean): ProjectData {
     project: {
       id: pid,
       title,
+      titleState: "set",
+      slugMatchesTitle: true,
       kind: "webapp",
-      slug: pid,
+      slug: `${slugBase(title)}-a1b2c3`,
       ownerSub: me.user.sub,
       myRole: "owner",
       status: "ready",
@@ -166,6 +168,7 @@ function makeProject(pid: string, title: string, seeded: boolean): ProjectData {
       appUrl: null,
       publishedSha: null,
       public: false,
+      access: "members",
       description: "",
       style: "miira",
       palette: "hav",
@@ -259,6 +262,22 @@ function files(d: ProjectData): FileEntry[] {
     .map((path) => ({ path, size: d.tree[path].length, locked: LOCKED.has(path), changed: d.changed.has(path) }));
 }
 
+// Like projects.slug_base in the control plane (without its sign-in lookalike rule).
+function slugBase(title: string): string {
+  const base = title
+    .toLowerCase()
+    .replace(/æ/g, "ae")
+    .replace(/ø/g, "oe")
+    .replace(/å/g, "aa")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24)
+    .replace(/-+$/, "");
+  return base || "vibe";
+}
+
+const slugMatches = (p: Project) => p.slug.replace(/-[0-9a-f]{6}$/, "") === slugBase(p.title);
+
 async function runTurn(d: ProjectData, th: Thread, text: string) {
   const pid = d.project.id;
   const turnId = id();
@@ -275,7 +294,11 @@ async function runTurn(d: ProjectData, th: Thread, text: string) {
   const part = (index: number, p: Message["parts"][number]) => {
     assistant.parts[index] = p;
     emit(pid, { event: "message.part", data: { threadId: th.id, messageId: mid, index, part: p } });
+    if (p.type === "tool") activity(p.status === "running" ? "tool" : "thinking");
   };
+  const activity = (state: "thinking" | "writing" | "tool" | "retrying") =>
+    emit(pid, { event: "turn.activity", data: { threadId: th.id, turnId, state } });
+  await sleep(1500); // the model thinks before its first tool call
 
   const steps: [number, Message["parts"][number]][] = [
     [0, { type: "tool", tool: "read", title: "Læser web/src/App.tsx", status: "running" }],
@@ -295,6 +318,7 @@ async function runTurn(d: ProjectData, th: Thread, text: string) {
 
   const reply = "Færdig! Jeg har opdateret stilarket, så overskriften bruger Miiras accentfarve. Se resultatet i forhåndsvisningen.";
   let acc = "";
+  activity("writing");
   for (const word of reply.split(" ")) {
     if (d.running.abort) break;
     acc += (acc ? " " : "") + word;
@@ -309,6 +333,14 @@ async function runTurn(d: ProjectData, th: Thread, text: string) {
   th.status = "idle";
   emit(pid, { event: "turn.finished", data: { threadId: th.id, turnId, commitSha: commit.sha, changedFiles: [path], status: stopped ? "stopped" : "done" } });
   emit(pid, { event: "budget", data: budgetFor(d) });
+  // Like naming.py: the first finished turn names a Vibe nobody has named.
+  if (!stopped && d.project.titleState === "default") {
+    const words = text.replace(/[^\p{L}\p{N} ]+/gu, " ").trim().split(/\s+/).slice(0, 4).join(" ");
+    const title = words ? words[0].toUpperCase() + words.slice(1) : d.project.title;
+    Object.assign(d.project, { title, titleState: "ai" as const });
+    d.project.slugMatchesTitle = slugMatches(d.project);
+    emit(pid, { event: "project.updated", data: { title, titleState: "ai", slugMatchesTitle: d.project.slugMatchesTitle } });
+  }
 
   runNext(d);
 }
@@ -324,7 +356,8 @@ const routes: [string, RegExp, Handler][] = [
     "POST",
     /^\/api\/projects$/,
     (_m, b) => {
-      const d = makeProject(b.fileId, b.title ?? "Ny Vibe", false);
+      const d = makeProject(b.fileId, b.title?.trim() || "Ny Vibe", false);
+      d.project.titleState = b.title?.trim() ? "set" : "default";
       d.usedTokens = 0;
       const palettes = MOCK_DESIGN.palettes.map((p) => p.id);
       d.project.style = b.style ?? "miira";
@@ -348,11 +381,23 @@ const routes: [string, RegExp, Handler][] = [
     return get(m[1]).project;
   }],
   ["PATCH", /^\/api\/projects\/([^/]+)$/, (m, b) => {
-    const keys = ["title", "description", "public", "style", "palette"];
-    const patch = Object.fromEntries(keys.filter((k) => b[k] !== undefined).map((k) => [k, b[k]]));
+    const keys = ["title", "description", "access", "style", "palette"];
+    const patch: Record<string, unknown> = Object.fromEntries(keys.filter((k) => b[k] !== undefined).map((k) => [k, b[k]]));
+    if (patch.access) patch.public = patch.access === "public";
     // Like agentd: a palette alone on an older Vibe gives it the Miira style.
     if (patch.palette && !get(m[1]).project.style && !patch.style) patch.style = "miira";
-    return Object.assign(get(m[1]).project, patch, { updatedAt: now() });
+    if (patch.title !== undefined) patch.titleState = "set";
+    const p = Object.assign(get(m[1]).project, patch, { updatedAt: now() });
+    p.slugMatchesTitle = slugMatches(p);
+    return p;
+  }],
+  ["POST", /^\/api\/projects\/([^/]+)\/slug$/, (m) => {
+    const p = get(m[1]).project;
+    if (p.slugMatchesTitle) throw new ApiError(409, "slug_matches", "Adressen passer allerede til navnet");
+    p.slug = `${slugBase(p.title)}-${Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0")}`;
+    p.slugMatchesTitle = true;
+    emit(p.id, { event: "project.updated", data: { slug: p.slug, slugMatchesTitle: true, previewUrl: p.previewUrl, appUrl: p.appUrl } });
+    return p;
   }],
   [
     "POST",

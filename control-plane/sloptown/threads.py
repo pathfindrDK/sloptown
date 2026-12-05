@@ -20,6 +20,7 @@ queue carries on.
 import asyncio
 import json
 import logging
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -29,7 +30,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, update
 
-from . import budgets
+from . import budgets, naming
 from .access import require_project
 from .audit import audit
 from .auth import CurrentPrincipal, Db
@@ -46,6 +47,7 @@ router = APIRouter()
 TURN_TIMEOUT = 30 * 60
 MAX_QUEUED = 20
 MAX_OUTPUT = 4000
+STREAM_INTERVAL = 0.25  # s: at most this often a growing text part is re-sent while it streams
 
 
 # ---------------------------------------------------------------- mapping
@@ -82,9 +84,19 @@ def map_part(part: dict[str, Any]) -> dict[str, Any] | None:
         elif status == "error":
             out["output"] = (state.get("error") or "")[:MAX_OUTPUT]
         return out
+    if t == "reasoning":
+        # The model's visible thinking, when the provider sends any (summaries). Empty while it
+        # only thinks in private: the studio's status line ("Tænker …") covers that.
+        done = bool((part.get("time") or {}).get("end"))
+        return {"type": "reasoning", "text": part.get("text", ""), "status": "done" if done else "running"}
     if t == "file" and str(part.get("mime", "")).startswith("image/"):
         return {"type": "image", "mime": part["mime"], "url": part.get("url", "")}
     return None
+
+
+def _shown(part: dict[str, Any]) -> bool:
+    """Reasoning without text is not shown (most turns: hidden reasoning)."""
+    return not (part["type"] == "reasoning" and not part["text"])
 
 
 def upload_note(up: dict[str, Any]) -> str:
@@ -113,7 +125,7 @@ def map_message(item: dict[str, Any], thread_id: str) -> dict[str, Any]:
         if meta.get("vibeAuthor"):
             author = meta["vibeAuthor"]
             break
-    parts = [mp for mp in (map_part(p) for p in raw_parts) if mp is not None]
+    parts = [mp for mp in (map_part(p) for p in raw_parts) if mp is not None and _shown(mp)]
     return {
         "id": info.get("id"),
         "threadId": thread_id,
@@ -178,6 +190,81 @@ async def publish_queue(db: Any, pid: str) -> None:
 
 
 # ---------------------------------------------------------------- turn manager
+
+class _Relay:
+    """Relays one turn's OpenCode parts to the studio.
+
+    OpenCode sends a text (or reasoning) part once when it starts and once when it ends;
+    the words in between come as `message.part.delta`. Those are folded into the part and
+    re-sent as `message.part` (whole text, upsert by index) at most every STREAM_INTERVAL,
+    so the reply grows while the model writes. `turn.activity` says what the agent is
+    doing (thinking / writing / tool / retrying) whenever that changes: a turn can spend
+    minutes between parts (hidden reasoning, a provider retrying), and without it the
+    studio could only show "Arbejder …".
+    """
+
+    def __init__(self, channel: str, thread_id: str, turn_id: str) -> None:
+        self.channel, self.thread_id, self.turn_id = channel, thread_id, turn_id
+        self.index: dict[str, list[str]] = {}  # message id -> part ids, in order of first publish
+        self.streams: dict[str, dict[str, Any]] = {}  # part id -> {messageId, part, sent}
+        self.state: tuple[Any, ...] | None = None
+
+    def activity(self, state: str, only_from: str | None = None, **extra: Any) -> None:
+        if only_from is not None and (self.state is None or self.state[0] != only_from):
+            return
+        key = (state, extra.get("attempt"))
+        if key == self.state:
+            return
+        self.state = key
+        hub.publish(self.channel, "turn.activity",
+                    {"threadId": self.thread_id, "turnId": self.turn_id, "state": state, **extra})
+
+    def _publish(self, message_id: str, part_id: str, mapped: dict[str, Any]) -> None:
+        ids = self.index.setdefault(message_id, [])
+        if part_id not in ids:
+            ids.append(part_id)
+        hub.publish(self.channel, "message.part", {
+            "threadId": self.thread_id, "messageId": message_id,
+            "index": ids.index(part_id), "part": dict(mapped),  # a copy: deltas keep growing ours
+        })
+
+    def part(self, raw: dict[str, Any]) -> None:
+        t = raw.get("type")
+        if t == "step-start":
+            self.activity("thinking")  # a new model call: nothing to show until it answers
+            return
+        mapped = map_part(raw)
+        if mapped is None:
+            return
+        pid, mid = raw.get("id", ""), raw.get("messageID", "")
+        if mapped["type"] in ("text", "reasoning"):
+            self.streams[pid] = {"messageId": mid, "part": mapped, "sent": time.monotonic()}
+        if mapped["type"] == "tool":
+            self.activity("tool" if mapped["status"] == "running" else "thinking")
+        elif mapped["type"] == "reasoning":
+            self.activity("thinking")
+        elif mapped["type"] == "text" and (raw.get("time") or {}).get("end"):
+            self.activity("thinking")  # the paragraph is done; a tool call or the end comes next
+        if _shown(mapped):
+            self._publish(mid, pid, mapped)
+
+    def delta(self, props: dict[str, Any]) -> None:
+        stream = self.streams.get(props.get("partID", ""))
+        if stream is None or props.get("field") != "text":
+            return
+        part = stream["part"]
+        part["text"] = part.get("text", "") + str(props.get("delta") or "")
+        self.activity("writing" if part["type"] == "text" else "thinking")
+        now = time.monotonic()
+        if now - stream["sent"] >= STREAM_INTERVAL and _shown(part):
+            stream["sent"] = now
+            self._publish(stream["messageId"], props["partID"], part)
+
+    def retry(self, st: dict[str, Any]) -> None:
+        nxt = st.get("next")
+        self.activity("retrying", attempt=st.get("attempt"), message=str(st.get("message") or "")[:300],
+                      retryAt=_ms_iso(nxt) if isinstance(nxt, (int, float)) else None)
+
 
 class TurnManager:
     def __init__(self) -> None:
@@ -322,6 +409,7 @@ class TurnManager:
         channel = f"project:{pid}"
         status, commit_sha, changed = "error", None, []
         thread_id = ""
+        name_from = ""  # the teacher's prompt, when this turn may name the Vibe (naming.py)
         try:
             async with sessionmaker()() as db:
                 turn = await db.get(Turn, turn_id)
@@ -362,6 +450,8 @@ class TurnManager:
                 await db.commit()
                 if changed:
                     hub.publish(channel, "files.changed", {"paths": changed})
+                if status == "done" and turn.publish_attempt is None and project.title_state == "default":
+                    name_from = turn.text
                 try:
                     hub.publish(channel, "budget", await budgets.budget_status(db, pid, turn.author_sub))
                 except Exception:
@@ -381,6 +471,20 @@ class TurnManager:
         finally:
             hub.publish(channel, "turn.finished", {"threadId": thread_id, "turnId": turn_id, "commitSha": commit_sha, "changedFiles": changed, "status": status})
             self._stop.discard(turn_id)
+            if name_from:
+                # Still holding the turn slot: a second call can't race this one. Once per
+                # Vibe, so the queue waits for it (a few seconds) only after the first turn.
+                try:
+                    await naming.name_after_turn(pid, name_from)
+                except Exception:
+                    log.exception("naming after turn %s failed", turn_id)
+            if thread_id:
+                # The page title follows the Vibe's: a new AI name, a rename that came
+                # while this turn ran, or an older Vibe still showing "Min Vibe".
+                async with sessionmaker()() as db:
+                    project = await db.get(Project, pid)
+                if project is not None:
+                    await naming.sync_page_title(project)
             await self._finish(pid)
 
     async def _finish(self, pid: str) -> None:
@@ -423,7 +527,7 @@ class TurnManager:
             parts.append({"type": "text", "text": upload_note(up),
                           "metadata": {"vibeUpload": {"name": up["name"], "fileCount": up["fileCount"],
                                                       "public": up.get("public")}}})
-        part_index: dict[str, list[str]] = {}
+        relay = _Relay(channel, thread.id, turn.id)
         seen_messages: set[str] = set()
         status = "done"
         async with await opencode(project, timeout=None) as client:
@@ -431,6 +535,7 @@ class TurnManager:
                 r = await client.post(f"/session/{sid}/prompt_async", json={"parts": parts})
                 if r.status_code >= 400:
                     raise_for(r, "OpenCode")
+                relay.activity("thinking")
                 async for _event, data in iter_sse(stream.aiter_lines()):
                     try:
                         ev = json.loads(data)
@@ -450,23 +555,30 @@ class TurnManager:
                         if (info.get("error") or {}).get("name") == "MessageAbortedError":
                             status = "stopped"
                     elif etype == "message.part.updated":
-                        raw = props.get("part", {})
-                        mapped = map_part(raw)
-                        if mapped is None:
-                            continue
-                        ids = part_index.setdefault(raw["messageID"], [])
-                        if raw["id"] not in ids:
-                            ids.append(raw["id"])
-                        hub.publish(channel, "message.part", {
-                            "threadId": thread.id, "messageId": raw["messageID"],
-                            "index": ids.index(raw["id"]), "part": mapped,
-                        })
+                        relay.part(props.get("part", {}))
+                    elif etype == "message.part.delta":
+                        relay.delta(props)
+                    elif etype == "session.status":
+                        st = props.get("status") or {}
+                        if st.get("type") == "idle":
+                            break
+                        if st.get("type") == "retry":
+                            relay.retry(st)
+                        elif st.get("type") == "busy":
+                            relay.activity("thinking", only_from="retrying")
+                    elif etype == "permission.asked":
+                        # Nobody can answer OpenCode here: an ask would hold the turn until
+                        # TURN_TIMEOUT. vibe-dev's opencode.json allows everything the agent may
+                        # do (the container is its sandbox), so an ask is a default we missed.
+                        log.warning("OpenCode asked for permission %s %s in project %s; allowing once",
+                                    props.get("permission"), props.get("patterns"), project.id)
+                        rr = await client.post(f"/permission/{props.get('id')}/reply", json={"reply": "once"})
+                        if rr.status_code >= 400:
+                            log.warning("permission reply failed: %s %s", rr.status_code, rr.text[:200])
                     elif etype == "session.error":
                         name = (props.get("error") or {}).get("name")
                         status = "stopped" if name == "MessageAbortedError" else "error"
-                    elif etype == "session.idle" or (
-                        etype == "session.status" and (props.get("status") or {}).get("type") == "idle"
-                    ):
+                    elif etype == "session.idle":
                         break
         return status
 

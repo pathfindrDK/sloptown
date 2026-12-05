@@ -1,6 +1,14 @@
 // Types mirror docs/internal-api.md. Change that file first.
 
+export type AppAccess = "members" | "miira" | "public";
+
 export type Role = "owner" | "editor" | "viewer";
+
+export type TitleState = "default" | "ai" | "set";
+
+/** `project.updated`: fields of the Project that changed outside this tab (the AI named
+ *  it, the owner gave it a new address). */
+export type ProjectUpdate = Partial<Pick<Project, "title" | "titleState" | "slug" | "slugMatchesTitle" | "previewUrl" | "appUrl">>;
 
 export type Me = {
   user: { sub: string; name: string; email: string; role: string; orgId: string; isSystemAdmin: boolean };
@@ -18,14 +26,24 @@ export type Project = {
   title: string;
   kind: ProjectKind;
   slug: string;
+  /** Who gave the title: nobody yet ("default": the AI names the Vibe after its first
+   *  turn), the AI ("ai": the studio mirrors it to Miira's file name, then PATCHes it
+   *  to "set"), or a person ("set"). */
+  titleState: TitleState;
+  /** The host name (slug) was made from the current title. It never follows a new
+   *  title by itself; the owner updates it (`api.updateSlug`). */
+  slugMatchesTitle: boolean;
   ownerSub: string;
   myRole: Role;
   status: "starting" | "ready" | "stopped" | "error";
   previewUrl: string | null;
   appUrl: string | null;
   publishedSha: string | null;
-  /** The published app opens without a Miira login. */
+  /** The published app opens without a Miira login (= `access === "public"`). */
   public: boolean;
+  /** Who opens the published app: the people it is shared with in Miira, anyone signed
+   *  in with Miira (any school), or anyone with the link. */
+  access: AppAccess;
   description: string;
   /** Design system and colour palette ids (GET /api/design). null: a "fra bunden"
    *  project, or a webapp from before design systems (Miira look, no palette yet). */
@@ -76,6 +94,8 @@ export type Part =
   | { type: "text"; text: string }
   | { type: "tool"; tool: string; title: string; status: "running" | "done" | "error"; input?: unknown; output?: string }
   | { type: "image"; mime: string; url: string }
+  /** The model's visible thinking (summaries), when the provider sends any; grows while it streams. */
+  | { type: "reasoning"; text: string; status: "running" | "done" }
   /** A file the teacher attached (a .zip is unpacked for the AI); `public`: its path in the app's public library. */
   | { type: "upload"; name: string; fileCount: number; public?: string };
 
@@ -145,8 +165,21 @@ export type Published = { publishedSha: string | null; url: string | null };
 /** `publish.failed`: an ApiError body (build_failed: log, check_failed: findings, ...). */
 export type PublishFailure = { error: string; message: string } & Record<string, unknown>;
 
+/** What the running turn is doing, sent whenever that changes (`turn.activity`). */
+export type TurnActivity = {
+  threadId: string;
+  turnId: string;
+  /** thinking: waiting on the model; writing: its reply streams; tool: a tool runs;
+   *  retrying: the model call failed and OpenCode tries again at `retryAt`. */
+  state: "thinking" | "writing" | "tool" | "retrying";
+  attempt?: number;
+  message?: string;
+  retryAt?: string | null;
+};
+
 export type ProjectEvent =
   | { event: "turn.started"; data: { threadId: string; turnId: string } }
+  | { event: "turn.activity"; data: TurnActivity }
   | { event: "message.part"; data: { threadId: string; messageId: string; index: number; part: Part } }
   | { event: "message.created"; data: Message }
   | {
@@ -166,6 +199,7 @@ export type ProjectEvent =
   | { event: "thread.updated"; data: Thread }
   | { event: "publish.checking"; data: PublishFixing }
   | { event: "project.published"; data: Published }
+  | { event: "project.updated"; data: ProjectUpdate }
   | { event: "publish.failed"; data: PublishFailure }
   | { event: "ping"; data: Record<string, never> };
 

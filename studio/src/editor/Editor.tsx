@@ -6,6 +6,7 @@ import { firstMessageAt, initialProjectState, onlyPlatformCommits, projectReduce
 import { meterFor } from "../lib/budget";
 import { useT } from "../lib/i18n";
 import { useShell } from "../lib/shell";
+import { useMirrorAiTitle } from "../lib/useAiTitle";
 import { TopBar } from "../components/TopBar";
 import { BudgetModal } from "../components/Budget";
 import { PublishErrorModal } from "../components/PublishError";
@@ -226,6 +227,15 @@ export function Editor({ project: initial, onBack }: { project: Project; onBack:
       }),
     [shell, project.id, canEdit, projectTitle],
   );
+
+  // The AI named the Vibe, or the owner gave it a new address (here or in another tab).
+  useEffect(() => {
+    const u = state.projectUpdate;
+    if (u) setProject((p) => ({ ...p, ...u }));
+  }, [state.projectUpdate]);
+
+  // A name the AI gave goes to Miira's file name too (drive:title), once.
+  useMirrorAiTitle(project, canEdit, shell, setProject);
 
   const onPreviewCommit = (c: Commit, parent: string | null) => {
     const path = c.files[0];

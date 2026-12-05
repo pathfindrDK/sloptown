@@ -17,7 +17,7 @@ Its home, and therefore all container storage, is on the LUKS vault
 | `containers/` | Containerfiles: `control-plane` (also the egress, `python -m sloptown.egress`), `fake-miira`, `studio` (data-only image with `/srv/studio`); `healthcheck.py` → `/usr/local/bin/sloptown-healthcheck <url>` in the control-plane image |
 | `systemd/` | `sloptown-nft.service` (system; loads `edge/nftables/sloptown.nft`), `sloptown-nightly.{service,timer}` (user; 02:30 Europe/Copenhagen) |
 | `pipeline/nightly.sh` | build → Trivy gate → smoke tests → push → `podman auto-update` → tell the control plane |
-| `dev-up.sh` | whole stack locally on 127.0.0.1:8080 (dev, uses the caller's podman socket); `--public <domain>` runs it on a real domain behind the password gate (see `../docs/deploy-public-test.md`; secrets in `deploy/.public.env`, gitignored); it uses the wildcard certificate in `/etc/sloptown/tls` (`SLOPTOWN_TLS_DIR`) when present. `SLOPTOWN_MIIRA_ORIGIN=<origin>` uses a real Miira (miira3) instead of fake-miira, in either mode; see `../docs/miira-integration.md` §11 |
+| `dev-up.sh` | whole stack locally on 127.0.0.1:8080 (dev, uses the caller's podman socket); `--public <domain>` runs it on a real domain behind the password gate (see `../docs/deploy-public-test.md`; secrets in `deploy/.public.env`, gitignored); it uses the wildcard certificate in `/etc/sloptown/tls` (`SLOPTOWN_TLS_DIR`) when present. `SLOPTOWN_MIIRA_ORIGIN=<origin>` uses a real Miira (miira3) instead of fake-miira, in either mode; see `../docs/miira-integration.md` §12 |
 | `test/platform-smoke.sh` | quadlet dry-run + boots db/cp/egress/fake-miira from images and probes them |
 | `test/wait-healthy.sh` | waits for cp/egress/fake-miira health |
 

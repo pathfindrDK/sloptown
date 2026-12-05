@@ -72,6 +72,7 @@ class Orchestrator(Protocol):
     async def container_ips(self, containers: list[str]) -> set[str]: ...
     async def publish(self, project_id: str, network: str, volume: str, seed: str, sha: str, tar: bytes, build: bool = True) -> str: ...
     async def unpublish(self, project_id: str) -> None: ...
+    async def remove_project(self, project_id: str, container: str, volume: str, network: str) -> None: ...
     async def container_image(self, container: str) -> str | None: ...
     async def replace_dev(self, project_id: str, container: str, network: str, volume: str, seed: str) -> str: ...
     async def roll_runtime(self, project_id: str, network: str, volume: str, seed: str) -> bool: ...
@@ -499,6 +500,18 @@ class PodmanOrchestrator:
     async def unpublish(self, project_id: str) -> None:
         await self._client.delete(f"{API}/containers/{runtime_container_name(project_id)}", params={"force": "true"})
 
+    async def remove_project(self, project_id: str, container: str, volume: str, network: str) -> None:
+        """Everything a project has on the host: the published app, its snapshot volumes,
+        the editor, the project volume and network (a copy Miira never kept, clones.py)."""
+        await self.unpublish(project_id)
+        r = await self._client.get(f"{API}/volumes/json", params={"filters": json.dumps({"label": ["sloptown=1"]})})
+        if r.status_code == 200:
+            for v in r.json() or []:
+                if str(v.get("Name", "")).startswith(f"vibe-pub-{project_id}-"):
+                    await self._client.delete(f"{API}/volumes/{v['Name']}", params={"force": "true"})
+        if container:
+            await self.discard(container, volume, network)
+
     async def container_image(self, container: str) -> str | None:
         r = await self._client.get(f"{API}/containers/{container}/json")
         return r.json().get("Image") if r.status_code == 200 else None
@@ -579,6 +592,7 @@ class FakeOrchestrator:
         self.runtime_image = "sha256:fake-runtime-1"
         self.build_error: str | None = None  # set to make the next publish fail its build
         self.published_snapshots: dict[str, tuple[bool, bytes]] = {}  # pid -> (built?, snapshot tar)
+        self.removed: list[str] = []  # project ids passed to remove_project
         self._n = 0
 
     async def image_id(self, image: str) -> str:
@@ -633,6 +647,11 @@ class FakeOrchestrator:
     async def unpublish(self, project_id: str) -> None:
         self.published.pop(project_id, None)
         self.containers.pop(runtime_container_name(project_id), None)
+
+    async def remove_project(self, project_id: str, container: str, volume: str, network: str) -> None:
+        await self.unpublish(project_id)
+        self.removed.append(project_id)
+        await self.discard(container, volume, network)
 
     async def container_image(self, container: str) -> str | None:
         c = self.containers.get(container)

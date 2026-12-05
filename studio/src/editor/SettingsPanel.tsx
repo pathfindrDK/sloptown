@@ -2,9 +2,9 @@
 // system and colours, who can open the published app, and its description.
 import { useEffect, useState } from "react";
 import type { IconState } from "../lib/embedBridge";
-import { CircleStop, ExternalLink, Globe, ImagePlus, Lock } from "lucide-react";
+import { CircleStop, ExternalLink, Globe, ImagePlus, Link2, Lock, LogIn } from "lucide-react";
 import { api } from "../api/client";
-import { ApiError, type Project } from "../api/types";
+import { ApiError, type AppAccess, type Project } from "../api/types";
 import { DesignPreview } from "../components/DesignPreview";
 import { ConfirmModal } from "../components/Modal";
 import { Select } from "../components/Select";
@@ -22,7 +22,14 @@ type Props = {
   onUnpublish: () => void;
 };
 
-type Patch = { description?: string; public?: boolean; style?: string; palette?: string };
+type Patch = { description?: string; access?: AppAccess; style?: string; palette?: string };
+
+// Narrow to wide: shared in Miira, anyone signed in with Miira (any school), anyone.
+const ACCESS_CHOICES = [
+  { id: "members", Icon: Lock, title: "settings.private", body: "settings.privateBody" },
+  { id: "miira", Icon: LogIn, title: "settings.miira", body: "settings.miiraBody" },
+  { id: "public", Icon: Globe, title: "settings.public", body: "settings.publicBody" },
+] as const;
 
 export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props) {
   const t = useT();
@@ -30,10 +37,13 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
   const shell = useShell();
   const catalog = useDesign();
   const owner = project.myRole === "owner";
+  // A control plane from before `access` only sends `public`.
+  const access: AppAccess = project.access ?? (project.public ? "public" : "members");
   const [description, setDescription] = useState(project.description);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [pendingStyle, setPendingStyle] = useState<string | null>(null);
+  const [askSlug, setAskSlug] = useState(false);
   useEffect(() => setDescription(project.description), [project.description]);
   const [icon, setIcon] = useState<IconState | null>(null);
   useEffect(() => shell.onIcon((fileId, next) => fileId === project.id && setIcon(next)), [shell, project.id]);
@@ -51,6 +61,32 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
       setSaving(false);
     }
   };
+
+  // The address never follows a new title by itself (links people were given would
+  // break); the owner moves it here, after a confirmation.
+  const slugOutdated = owner && project.slugMatchesTitle === false;
+  const published = !!(project.publishedSha && project.appUrl);
+  const updateSlug = async () => {
+    setSaving(true);
+    setFailed(null);
+    try {
+      onChange(await api.updateSlug(project.id));
+      setAskSlug(false);
+    } catch {
+      setFailed(t("common.error"));
+      setAskSlug(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const slugButton = slugOutdated && (
+    <>
+      <p className="muted">{t("settings.addressOutdated")}</p>
+      <button className="btn btn--3d btn--small" disabled={saving} onClick={() => setAskSlug(true)}>
+        <Link2 size={14} /> {t("settings.addressUpdate")}
+      </button>
+    </>
+  );
 
   // Vibes from before palettes existed have none: their app looks like Miira's.
   const currentPalette = catalog?.palettes.find((p) => p.id === (project.palette ?? "miira")) ?? null;
@@ -135,7 +171,7 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
 
       <section className="settings__section">
         <h3>{t("settings.publication")}</h3>
-        {project.publishedSha && project.appUrl ? (
+        {published && project.appUrl ? (
           <>
             <p>
               {t("settings.publishedAt")}{" "}
@@ -143,31 +179,46 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
                 {project.appUrl.replace(/^https?:\/\//, "").replace(/\/$/, "")} <ExternalLink size={12} aria-hidden />
               </a>
             </p>
+            {slugButton}
             <button className="btn btn--3d btn--small" onClick={onUnpublish}>
               <CircleStop size={14} /> {t("unpublish.action")}
             </button>
           </>
         ) : (
-          <p className="muted">{t("settings.notPublished")}</p>
+          <>
+            <p className="muted">{t("settings.notPublished")}</p>
+            {slugButton}
+          </>
         )}
       </section>
+
+      {askSlug && (
+        <ConfirmModal
+          title={t("settings.addressConfirmTitle")}
+          body={t(published ? "settings.addressConfirmBody" : "settings.addressConfirmBodyUnpublished").replace("{title}", project.title)}
+          confirmLabel={t("settings.addressConfirm")}
+          busy={saving}
+          onConfirm={updateSlug}
+          onCancel={() => setAskSlug(false)}
+        />
+      )}
 
       <section className="settings__section">
         <h3 id="settings-access">{t("settings.access")}</h3>
         <div className="choice-cards" role="radiogroup" aria-labelledby="settings-access">
-          {([false, true] as const).map((pub) => (
+          {ACCESS_CHOICES.map(({ id, Icon, title, body }) => (
             <button
-              key={String(pub)}
+              key={id}
               role="radio"
-              aria-checked={project.public === pub}
+              aria-checked={access === id}
               disabled={!owner || saving}
-              className={`choice-card${project.public === pub ? " is-active" : ""}`}
-              onClick={() => project.public !== pub && save({ public: pub })}
+              className={`choice-card${access === id ? " is-active" : ""}`}
+              onClick={() => access !== id && save({ access: id })}
             >
-              {pub ? <Globe size={18} aria-hidden /> : <Lock size={18} aria-hidden />}
+              <Icon size={18} aria-hidden />
               <span>
-                <strong>{t(pub ? "settings.public" : "settings.private")}</strong>
-                <span className="muted">{t(pub ? "settings.publicBody" : "settings.privateBody")}</span>
+                <strong>{t(title)}</strong>
+                <span className="muted">{t(body)}</span>
               </span>
             </button>
           ))}

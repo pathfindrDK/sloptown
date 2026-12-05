@@ -8,7 +8,7 @@ and database; its notes are in the second half of this file.
 
 Contracts (change them first, then the code):
 - `../docs/internal-api.md` — every endpoint, event, header, env var and table here.
-- `../docs/miira-integration.md` — OIDC, launch token, members API, webhook, admin JWT.
+- `../docs/miira-integration.md` — OIDC, launch token, members API, webhook, admin JWT, clone API (§9).
 
 ## Control plane
 
@@ -26,18 +26,20 @@ Contracts (change them first, then the code):
 | `access.py` | Role resolution: owner → launch `file_role` → cached members; `require_project` |
 | `members.py` | Members API fetch + `members_cache` (TTL, stale fallback), `for_app` strips `sub` |
 | `design.py` | Design systems and palettes: the catalog (`template-design/catalog.json`, copied into the image at `design_catalog`; repo copy as fallback), id lists, a random palette for Vibes started without one |
-| `projects.py` | Project CRUD, create = warm-pool claim (+ agentd `/design` with `starter` for a webapp, `/reset-scratch` for `kind="scratch"`); `PATCH` style/palette = agentd `/design` under the turn lock (`409 turn_running`), audit `project.design`; `GET /api/design` serves the catalog; unpublish, budget, one-time host-session URLs, `/download` (.zip). The owner's first open answers `not_started`; a scratch project is published as its files with an optional server (`publishing.static_site_tar`: `api/` stays at `api/`, the rest under `web/dist/`, no build; `require_webapp` only guards style/palette) |
+| `projects.py` | Project CRUD (a create without a title is "Ny Vibe", `title_state="default"`; any PATCH of the title is `"set"`), `POST /slug` (owner: a new slug from the current title, audit `project.slug`, SSE `project.updated`; old hosts stop answering), create = warm-pool claim (+ agentd `/design` with `starter` for a webapp, `/reset-scratch` for `kind="scratch"`); `PATCH` style/palette = agentd `/design` under the turn lock (`409 turn_running`), audit `project.design`; `GET /api/design` serves the catalog; unpublish, budget, one-time host-session URLs, `/download` (.zip). The owner's first open answers `not_started`; a scratch project is published as its files with an optional server (`publishing.static_site_tar`: `api/` stays at `api/`, the rest under `web/dist/`, no build; `require_webapp` only guards style/palette) |
 | `publishing.py` | `POST /api/projects/{pid}/publish`: agentd `/export` → `appcheck` scan → release (orchestrator build + run), or an AI fix turn in the "Tjek før udgivelse" thread (`Turn.publish_attempt`); `after_fix_turn` (called by `TurnManager._run` while it still holds the turn slot) rescans HEAD and releases, retries (`MAX_FIX_ATTEMPTS` = 2) or emits `publish.failed` |
 | `appcheck.py` | The pre-publish static scan of the exported tar: request loops without a delay, `useEffect` without deps, eval/exec, SQL from strings, `shell=True`, keys in code; `fix_prompt` for the AI |
+| `naming.py` | The AI names a Vibe started without a name: after its first `done` turn (`TurnManager._run`, still holding the turn slot) the small model gets the prompt through the egress with the dev token (build budget); set only while `title_state` is still `"default"` (row lock), then `"ai"`, audit `project.rename { by: "ai" }`, SSE `project.updated`. Failures leave the title for the next turn. `sync_page_title`: the app's `<title>` follows the Vibe's title through agentd `POST /title` (create, PATCH, end of every turn, before publish; never fails its caller) |
 | `pool.py` | Warm pool: `claim` (`FOR UPDATE SKIP LOCKED`), `refill_once`/`refill_loop` (advisory lock), stale-image discard |
 | `orchestrator.py` | Podman libpod REST (hardened specs, networks, volumes, rename, publish via volume import, runtime roll, editor replace); `FakeOrchestrator` for tests |
 | `containers.py` | httpx clients for vibe-agentd (:4097, bearer) and opencode serve (:4096, basic) in `vibe-dev` |
 | `threads.py` | Threads (= OpenCode sessions) and `TurnManager`: one turn per project, a persistent queue (edit, delete, send now, paused by Stop), event mapping, commit after turn; a turn's `uploads` (manifests) become an `[Attachment]` text part for the agent (with the public-library path and URL when there is one) with `metadata.vibeUpload`, mapped back to an `upload` part (`public?`) |
 | `files.py` | Files, history, diff, restore via agentd; `/raw` media bytes for the file preview (sandboxed, attachment, nosniff); `commit_turn`; agentd `files.changed` relay; chat attachments: `POST /api/projects/{pid}/uploads` (raw bytes ≤ 25 MB → agentd `/uploads`, Danish errors, audit `project.upload`) and `upload_manifests` for the message route: agentd `POST /uploads/{id}/public` copies a sent image/sound/video/PDF into the app's public library (falls back to `GET` on an older agentd), audit `project.upload.public` |
 | `events.py` | In-process pub/sub (`project:<pid>`, `members:<pid>`) and SSE helpers |
-| `edge.py` | Caddy `forward_auth` (`/edge/auth/app`, `/edge/auth/preview`), `/auth/app-login`, `/edge/session`, `/edge/tls-ask`, dev view-as |
+| `edge.py` | Caddy `forward_auth` (`/edge/auth/app`, `/edge/auth/preview`), `/auth/app-login`, `/edge/session`, `/edge/tls-ask`, dev view-as. App access by `Project.app_access` (`members` / `miira` / `public`, docs/internal-api.md "App access"): with `miira`, a signed-in non-member gets `viewer` under `local_member_id` with the name from their own login |
 | `platform.py` | `/platform/*` for app code via egress (members, members SSE, dev whoami) |
 | `hooks.py` | `/hooks/miira/access-changed` (HMAC + timestamp), cache refresh, notifications |
+| `clones.py` | Miira's "Lav en kopi" (`/miira/v1/*`, contract §9): clone-token auth (`aud=sloptown-clone`, ≤ 60 s, `jti` single use as `clone:<jti>`), `clone_jobs` (target id = idempotency key), the background copy (source agentd `GET /clone/source` under the turn lock → claim a slot as a `status="cloning"` project → target `/reset-scratch` or `/design`, `/clone/databases`, `/clone/files` fed by the source's `/export` stream → editor restart → `ready`), failure clean-up (`orchestrator.remove_project`), `recover` at start-up (restart from scratch, ≤ 3 attempts), `DELETE` (copies only), the hourly `cleanup_loop` (copies > 24 h whose file the members API 404s) |
 | `internal.py` | `/internal/images/rolled` and the idle-editor image rollover loop |
 | `activity.py` | `touch(pid)` (debounced `last_active_at`), idle-stop loop for `vibe-dev` containers |
 | `notify.py` | Budget notices to watchers: levels once per window, SMTP after commit (egress calls it) |
@@ -59,7 +61,8 @@ podman run --rm --network host -v $PWD:/src:Z -v sloptown-uv-cache:/root/.cache/
 ```
 
 Control-plane tests: `test_auth`, `test_projects` (incl. pool), `test_publishing`, `test_appcheck`, `test_edge`,
-`test_members_hooks`, `test_turns`, `test_files`, `test_internal`. Fixtures are in
+`test_members_hooks`, `test_turns`, `test_files`, `test_internal`, `test_clones` (clone API: tokens, idempotency,
+409/404, failure clean-up, too large, old-image source, DELETE, cancel, restart recovery, orphan clean-up). Fixtures are in
 `tests/a_support.py` (`env` fixture: ASGI client, `FakeMiira` on respx, `FakeOrchestrator`,
 captured hub events). They reuse B's database fixtures (`sloptown_test_b`, truncated per
 test), so both suites run in one session. Mock container services at
@@ -139,6 +142,23 @@ plane must run as container `sloptown-cp` on the same Podman so it can join proj
 - **Never forward `sub` to apps.** Members carry the service-level `sub` for our own mapping;
   `members.for_app`/`to_app` strip it. Apps get the per-Vibe `id` in `X-Vibe-User` (or a
   local HMAC fallback id), never `sub`.
+- **The host name never follows the title.** `Project.slug` is made once from the title
+  (`make_slug`: lookalike words → `vibe`, random suffix); a rename, by a person or the AI,
+  only flips `slugMatchesTitle`. Moving it breaks every link people were given, so only
+  the owner's `POST /api/projects/{pid}/slug` does, with no redirect from the old host.
+  Nothing else is keyed by the slug: keep it that way (containers by project id, host
+  sessions by project id, the cookie host-only).
+- **A title a person set is never replaced.** `title_state`: `default` (the AI may name it,
+  once), `ai` (the studio still has to send `drive:title` to Miira, then PATCHes it to
+  `set`), `set`. Rows from before the column are `set`.
+- **A copy never touches its source and is never half there.** `clones.py` reads the source
+  (HEAD under its turn lock, `/export` of that sha) and writes only the target; until the
+  last transaction the target is `status="cloning"`, which `require_project` and the project
+  list treat as absent, and any failure removes it entirely. `clone_jobs` rows stay as long
+  as the copy: they are what lets `DELETE /miira/v1/projects/{id}` and the orphan clean-up
+  touch a project, so never delete one for a live copy. New per-project state (tables,
+  settings) must be decided for copies too: copied (code-like) or reset (data, sharing,
+  publishing, budgets, secrets), see contract §9.
 - **Audit-log every state change** (`audit()` in the same transaction): login, launch,
   terms, project create/rename/publish/unpublish/restore, thread create/update, turn
   start/finish/stop, host sessions, member changes, image rollouts.
@@ -179,7 +199,14 @@ plane must run as container `sloptown-cp` on the same Podman so it can join proj
   if agentd returns them.
 - OpenCode API targeted: opencode-ai **1.19.4** (`/session`, `/session/{id}/prompt_async`,
   `/session/{id}/message`, `/session/{id}/abort`, `/event`). Events used: `message.updated`,
-  `message.part.updated`, `session.idle`, `session.status`, `session.error`.
+  `message.part.updated`, `message.part.delta` (a text/reasoning part's words between its
+  start and end: without it a reply only appears when the paragraph is done), `session.idle`,
+  `session.status` (`idle` ends the turn, `retry`/`busy` → `turn.activity`), `session.error`,
+  `permission.asked` (answered `POST /permission/{id}/reply {reply:"once"}` with a warning
+  log: an unanswered ask would hold the turn until `TURN_TIMEOUT`).
+  `_Relay` in `threads.py` folds deltas into the part (re-sent every `STREAM_INTERVAL`) and
+  publishes `turn.activity` on each change of state; publish copies, since it keeps growing
+  its own dict.
 
 
 ## Egress, budgets, admin API

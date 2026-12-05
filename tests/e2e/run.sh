@@ -32,9 +32,15 @@ SLOPTOWN_OPENAI_BASE_URL=http://sloptown-fake-openai:8300/v1 SLOPTOWN_OPENAI_API
 SLOPTOWN_BRAVE_SEARCH_URL=http://sloptown-fake-openai:8300/brave/res/v1/web/search SLOPTOWN_BRAVE_API_KEY=brave-e2e-fake \
   deploy/dev-up.sh "${BUILD_ARGS[@]}"
 
+# The copy step (test_12) reads the Vibes' SQLite through the libpod API.
+SOCK_ARGS=()
+SOCK="$(podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null || true)"
+SOCK="${SOCK#unix://}"
+if [ -S "$SOCK" ]; then SOCK_ARGS=(-v "$SOCK:/podman.sock" -e E2E_PODMAN_SOCK=/podman.sock); fi
+
 set +e
 podman run --rm --network host -v "$ROOT:/src:Z" -v sloptown-uv-cache:/root/.cache/uv -w /src/tests/e2e \
-  -e UV_PROJECT_ENVIRONMENT=/tmp/venv $UV \
+  -e UV_PROJECT_ENVIRONMENT=/tmp/venv "${SOCK_ARGS[@]}" $UV \
   uv run --no-project --with pytest --with httpx pytest -q -p no:cacheprovider ${E2E_PYTEST_ARGS:-} test_e2e.py
 rc=$?
 set -e

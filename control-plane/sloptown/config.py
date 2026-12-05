@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     app_search_enabled: bool = True
     brave_search_url: str = "https://api.search.brave.com/res/v1/web/search"
 
+    # Clone API ("Lav en kopi", clones.py): biggest tree a copy may carry, how long one may
+    # run, and after how many hours a copy Miira never made a file for is removed.
+    clone_max_mb: int = 2048
+    clone_timeout_seconds: int = 1800
+    clone_orphan_hours: int = 24
+
     # Admin API
     admin_allowed_ips: list[str] = []  # also enforced at the edge; empty = edge only
 

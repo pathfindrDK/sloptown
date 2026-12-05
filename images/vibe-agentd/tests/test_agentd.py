@@ -1,4 +1,5 @@
 import io
+import json
 import subprocess
 import tarfile
 
@@ -360,3 +361,186 @@ def test_public_library_skips_zips_and_text_and_follows_the_kind(client, tmp_pat
     v = client.post("/uploads", params={"name": "film.mp4"}, content=b"mp4").json()
     assert client.post(f"/uploads/{v['id']}/public").json()["public"] is None
     assert list(outside.iterdir()) == []
+
+
+PAGE = '<!doctype html>\n<html lang="da">\n  <head>\n    <title>Min Vibe</title>\n  </head>\n</html>\n'
+
+
+def test_title_follows_the_vibe_until_someone_chooses_one(client, tmp_path):
+    page = tmp_path / "web" / "index.html"
+    page.write_text(PAGE)
+    client.post("/commit", json={"message": "Side"})
+    (tmp_path / "web" / "Draft.tsx").write_text("half done\n")  # never committed by /title
+
+    r = client.post("/title", json={"title": "Brøk & quiz <5.a>"}).json()
+    assert r["changed"] and r["files"] == ["web/index.html"] and r["authorName"] == "SlopTown"
+    assert "<title>Brøk &amp; quiz &lt;5.a&gt;</title>" in page.read_text()
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=tmp_path, capture_output=True, text=True).stdout
+    assert status.strip() == "?? web/Draft.tsx"
+
+    assert client.post("/title", json={"title": "Brøk & quiz <5.a>"}).json()["reason"] == "same"
+    # A title the platform wrote may be replaced by the next one.
+    assert client.post("/title", json={"title": "Lydspor"}).json()["changed"]
+    assert "<title>Lydspor</title>" in page.read_text()
+
+    # The agent (or the teacher through it) chose its own: it stays.
+    page.write_text(PAGE.replace("Min Vibe", "Lydsporet – hør og gæt"))
+    client.post("/commit", json={"message": "AI", "trailers": {"Vibe-Author": "Mette"}})
+    assert client.post("/title", json={"title": "Andet"}).json() == {"changed": False, "reason": "custom", "sha": None}
+    assert "Lydsporet – hør og gæt" in page.read_text()
+
+
+def test_title_replaces_the_template_titles_and_knows_both_templates():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    for page in ("template/web/index.html", "template-scratch/index.html"):
+        m = agentd.TITLE_TAG.search((root / page).read_text())
+        assert m and m.group(2).strip() in agentd.TEMPLATE_TITLES, page
+
+
+def test_title_without_a_page_or_tag(client, tmp_path):
+    assert client.post("/title", json={"title": "X"}).json()["reason"] == "no_page"
+    (tmp_path / "web" / "index.html").write_text("<html></html>")
+    assert client.post("/title", json={"title": "X"}).json()["reason"] == "no_title"
+    assert client.post("/title", json={"title": ""}).status_code == 422
+
+
+# ---------------------------------------------------------------- copies ("Lav en kopi")
+
+
+def _source_with_data(src, monkeypatch):
+    """A worked-on Vibe: code, an asset, a committed .env, a database with rows."""
+    import sqlite3
+
+    monkeypatch.setattr(agentd, "WORKSPACE", src)
+    c = _seed_by_platform(src)
+    (src / "web" / "App.tsx").write_text("export const MARK = 'genkendelig-kode'\n")
+    (src / "web" / "public").mkdir()
+    (src / "web" / "public" / "logo.png").write_bytes(b"\x89PNG-asset")
+    (src / ".env").write_text("OPENAI_KEY=hemmelig\n")
+    (src / ".env.example").write_text("OPENAI_KEY=\n")
+    (src / "web" / "index.html").write_text("<title>Min Vibe</title>\n")
+    c.post("/commit", json={"message": "AI", "trailers": {"Vibe-Thread": "t1", "Vibe-Author": "Mette"}})
+    (src / "web" / "index.html").write_text("<title>Quiz</title>\n")
+    c.post("/commit", json={"message": "Titel", "trailers": {"Vibe-Author": "SlopTown", "Vibe-Title": "Quiz"}})
+    (src / ".data").mkdir()
+    db = sqlite3.connect(src / ".data" / "app.sqlite")
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE answers (id INTEGER PRIMARY KEY AUTOINCREMENT, pupil TEXT NOT NULL, text TEXT);
+        CREATE INDEX ix_answers_pupil ON answers(pupil);
+        CREATE VIEW answer_count AS SELECT pupil, count(*) AS n FROM answers GROUP BY pupil;
+        CREATE TRIGGER no_empty BEFORE INSERT ON answers WHEN NEW.text = '' BEGIN SELECT RAISE(ABORT, 'empty'); END;
+        CREATE VIRTUAL TABLE notes USING fts5(body);
+        INSERT INTO answers (pupil, text) VALUES ('Ali', 'mit svar'), ('Freja', 'hemmeligt');
+        INSERT INTO notes (body) VALUES ('persondata');
+        PRAGMA user_version = 3;
+    """)
+    db.close()
+    (src / ".data" / "uploads-by-app.bin").write_bytes(b"pupil file")
+    (src / ".uploads").mkdir()
+    (src / ".uploads" / "chat.png").write_bytes(b"chat attachment")
+    return c
+
+
+def test_copy_carries_code_assets_and_empty_tables(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setattr(agentd, "TOKEN", "t0k")
+    monkeypatch.setattr(agentd, "PLATFORM_DIR", tmp_path / "platform")
+    monkeypatch.setattr(agentd, "PLATFORM_FILES", ["AGENTS.md"])
+    (tmp_path / "platform").mkdir()
+    (tmp_path / "platform" / "AGENTS.md").write_text("# platform rules v2\n")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir(), dst.mkdir()
+    c = _source_with_data(src, monkeypatch)
+    (src / "web" / "App.tsx").write_text("half-finished AI edit\n")  # uncommitted: not copied
+
+    info = c.get("/clone/source").json()
+    head = c.get("/history").json()["commits"][0]["sha"]
+    assert info["sha"] == head and info["kind"] == "webapp" and info["platformTitles"] == ["Quiz"]
+    [app_db] = info["databases"]
+    assert app_db["name"] == "app.sqlite" and app_db["userVersion"] == 3
+    assert {o["name"] for o in app_db["schema"]} >= {"answers", "ix_answers_pupil", "answer_count", "no_empty", "notes"}
+    assert "mit svar" not in json.dumps(info) and "persondata" not in json.dumps(info)
+    tar = c.post("/export", json={"sha": info["sha"], "check": False}).content
+
+    monkeypatch.setattr(agentd, "WORKSPACE", dst)
+    t = _seed_by_platform(dst)
+    (dst / ".git" / "info" / "exclude").write_text(agentd.EXCLUDE)
+    (dst / ".data").mkdir()
+    (dst / ".data" / "app.sqlite").write_bytes(b"template data")
+    r = t.post("/clone/databases", json={"databases": info["databases"]})
+    assert r.status_code == 200, r.text
+    r = t.post("/clone/files", params={"sourceSha": info["sha"], "message": "Kopi af Quiz", "title": ["Quiz"],
+                                       "pageTitle": "Kopi af Quiz"},
+               content=tar, headers={"Content-Type": "application/x-tar"})
+    assert r.status_code == 200, r.text
+    first = r.json()
+
+    assert (dst / "web" / "App.tsx").read_text() == "export const MARK = 'genkendelig-kode'\n"
+    assert (dst / "web" / "public" / "logo.png").read_bytes() == b"\x89PNG-asset"
+    assert not (dst / ".env").exists() and (dst / ".env.example").exists(), "secrets stay behind"
+    assert (dst / "AGENTS.md").read_text() == "# platform rules v2\n", "this image's platform files"
+    assert (dst / ".opencode" / "state").read_text() == "keep"
+    assert not (dst / ".uploads" / "chat.png").exists() and not (dst / ".data" / "uploads-by-app.bin").exists()
+    commits = t.get("/history").json()["commits"]
+    assert [x["message"] for x in commits] == ["Kopi af Quiz"] and commits[0]["sha"] == first["sha"]
+    assert (dst / "web" / "index.html").read_text() == "<title>Kopi af Quiz</title>\n", "in the one commit"
+    assert agentd.platform_titles() == {"Quiz", "Kopi af Quiz"}, "the page title keeps following the name"
+    assert not agentd.only_platform_commits(), "the copy is work: reset-scratch and starter must refuse"
+    assert not any(f["changed"] for f in t.get("/files").json()["files"])
+
+    db = sqlite3.connect(dst / ".data" / "app.sqlite")
+    assert db.execute("SELECT count(*) FROM answers").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 0
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+    assert {"answers", "ix_answers_pupil", "answer_count", "no_empty", "notes"} <= names
+    db.execute("INSERT INTO answers (pupil, text) VALUES ('Noah', 'ny')")
+    db.commit()
+    db.close()
+    src_db = sqlite3.connect(src / ".data" / "app.sqlite")
+    assert src_db.execute("SELECT count(*) FROM answers").fetchone()[0] == 2, "the original is untouched"
+    src_db.close()
+
+    # Idempotent for the same source commit; anything else after the copy is refused.
+    again = t.post("/clone/files", params={"sourceSha": info["sha"], "message": "Kopi af Quiz"}, content=tar)
+    assert again.status_code == 200 and again.json()["sha"] == first["sha"]
+    assert t.post("/clone/files", params={"sourceSha": "b" * 40, "message": "x"}, content=tar).status_code == 409
+    assert t.post("/clone/databases", json={"databases": []}).status_code == 409
+    assert t.post("/reset-scratch").status_code == 409
+
+
+def test_copy_refuses_work_bad_trees_and_oversize(tmp_path, monkeypatch):
+    monkeypatch.setattr(agentd, "TOKEN", "t0k")
+    monkeypatch.setattr(agentd, "WORKSPACE", tmp_path)
+    t = _seed_by_platform(tmp_path)
+    sha = "a" * 40
+    r = t.post("/clone/files", params={"sourceSha": sha, "message": "Kopi"}, content=b"not a tar")
+    assert r.status_code == 422
+    assert (tmp_path / "web" / "App.tsx").exists(), "a broken upload changes nothing"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("../escape.txt")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"x"))
+        link = tarfile.TarInfo("web/link")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        tar.addfile(link)
+    r = t.post("/clone/files", params={"sourceSha": sha, "message": "Kopi"}, content=buf.getvalue())
+    assert r.status_code == 422
+    assert not (tmp_path.parent / "escape.txt").exists()
+
+    monkeypatch.setattr(agentd, "WORKSPACE", tmp_path.parent / (tmp_path.name + "-2"))
+    agentd.WORKSPACE.mkdir()
+    t = _seed_by_platform(agentd.WORKSPACE)
+    monkeypatch.setattr(agentd, "CLONE_MAX", 10)
+    r = t.post("/clone/files", params={"sourceSha": sha, "message": "Kopi"}, content=b"x" * 100)
+    assert r.status_code == 413
+    bad = {"databases": [{"name": "app.sqlite", "schema": [{"type": "table", "name": "x", "sql": "NOT SQL"}]}]}
+    assert t.post("/clone/databases", json=bad).status_code == 422
+    assert t.post("/clone/databases", json={"databases": [{"name": "../x", "schema": []}]}).status_code == 422
+    (agentd.WORKSPACE / "web" / "App.tsx").write_text("work\n")
+    assert t.post("/clone/databases", json={"databases": []}).status_code == 409, "uncommitted work"

@@ -21,6 +21,7 @@ from . import (
     activity,
     admin,
     auth,
+    clones,
     edge,
     files,
     hooks,
@@ -69,6 +70,7 @@ async def reconnect_loop() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await create_all()
     await threads.turns.recover()
+    await clones.recover()
     hub.on_first = files.start_relay
     hub.on_last = files.stop_relay
     tasks: list[asyncio.Task[Any]] = []
@@ -77,6 +79,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         tasks.append(asyncio.create_task(refill_loop(), name="pool-refill"))
         tasks.append(asyncio.create_task(internal.editor_rollover_loop(), name="editor-rollover"))
         tasks.append(asyncio.create_task(activity.idle_stop_loop(), name="idle-stop"))
+        tasks.append(asyncio.create_task(clones.cleanup_loop(), name="clone-cleanup"))
     try:
         yield
     finally:
@@ -102,6 +105,7 @@ def create_app() -> FastAPI:
         hooks.router,
         internal.router,
         admin.router,  # mounted at /admin/v1 by its own prefix
+        clones.router,  # /miira/v1: Miira's "Lav en kopi"
     ):
         app.include_router(r)
 

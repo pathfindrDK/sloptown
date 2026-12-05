@@ -222,3 +222,127 @@ async def test_only_the_owner_can_make_an_app_public(env):
     assert r.status_code == 403
     r = await env.client.patch("/api/projects/e1", json={"description": "  Gloser til 1. A  "}, headers=coed)
     assert r.status_code == 200 and r.json()["description"] == "Gloser til 1. A" and r.json()["public"] is False
+
+
+async def test_updating_the_slug_moves_the_app_and_drops_the_old_host(env):
+    """A new title never moves the host by itself; the owner's POST /slug does, and the
+    old host stops answering (no redirect, no certificate)."""
+    from sqlalchemy import select
+
+    from sloptown.models import AuditLog
+
+    p, owner = await published(env, "s1")
+    old_app, old_preview = f"{p['slug']}.{APPS}", f"preview-{p['slug']}.{APPS}"
+    assert p["slugMatchesTitle"] is True
+    r = await env.client.post("/api/projects/s1/slug", headers=owner)
+    assert r.status_code == 409 and r.json()["error"] == "slug_matches"
+
+    r = await env.client.patch("/api/projects/s1", json={"title": "Brøkquiz for 5.a"}, headers=owner)
+    assert r.json()["slug"] == p["slug"] and r.json()["slugMatchesTitle"] is False
+
+    editor = await env.user("s-ed")
+    await env.share("s1", "s-ed", "editor")
+    r = await env.client.post("/api/projects/s1/slug", headers=editor)
+    assert r.status_code == 403
+
+    r = await env.client.post("/api/projects/s1/slug", headers=owner)
+    assert r.status_code == 200, r.text
+    moved = r.json()
+    new_app = f"{moved['slug']}.{APPS}"
+    assert moved["slug"].startswith("broekquiz-for-5-a-") and moved["slugMatchesTitle"] is True
+    assert moved["appUrl"] == f"http://{new_app}:8080/" and moved["previewUrl"].startswith(f"http://preview-{moved['slug']}.")
+    assert env.events("project.updated")[-1] == {k: moved[k] for k in ("slug", "slugMatchesTitle", "previewUrl", "appUrl")}
+    row = (await env.db.execute(select(AuditLog).where(AuditLog.action == "project.slug"))).scalar_one()
+    assert row.details == {"from": p["slug"], "to": moved["slug"], "published": True} and row.actor_sub == "s-t"
+
+    # The runtime is addressed by project id: the new host reaches the same container.
+    r = await env.client.get("/edge/auth/app", headers=fwd(new_app))
+    assert r.status_code == 302
+    r = await env.client.get(f"/auth/app-login?{urlparse(r.headers['location']).query}", headers=owner)
+    assert r.headers["location"].startswith(f"http://{new_app}")
+    cookie = await host_cookie(env, new_app, r.headers["location"])
+    r = await env.client.get("/edge/auth/app", headers=fwd(new_app, cookie=cookie))
+    assert r.status_code == 200 and r.headers["x-vibe-upstream"] == "fake-vibe-run-s1:8000"
+    r = (await env.client.post("/api/projects/s1/app-session", headers=owner)).json()
+    assert r["url"].startswith(f"http://{new_app}")
+
+    for host in (old_app, old_preview):
+        assert (await env.client.get("/edge/auth/app", headers=fwd(host))).status_code == 404
+        assert (await env.client.get("/edge/tls-ask", params={"domain": host})).status_code == 404
+    assert (await env.client.get("/edge/tls-ask", params={"domain": new_app})).status_code == 200
+
+
+async def test_miira_login_tier_lets_anyone_signed_in_use_the_app(env):
+    """"Alle med et Miira-login": between members only and public. Anyone with a SlopTown
+    session from Miira (any school) uses the app as a viewer under a local id."""
+    from sqlalchemy import select
+
+    from sloptown.models import AuditLog
+
+    p, owner = await published(env)
+    host = f"{p['slug']}.{APPS}"
+    q = "project=e1&kind=app&next=%2F"
+    member = await env.share("e1", "s-elev", "viewer", name="Ali Ø", classes=["7.A"])
+    member_h = await env.user("s-elev", role="elev")
+    outsider = await env.user("s-ude", role="elev", name="Emil Juhl")
+    assert (await env.client.get(f"/auth/app-login?{q}", headers=outsider)).status_code == 403  # default: members
+
+    await env.share("e1", "s-coed", "editor", name="Medlærer")
+    coed = await env.user("s-coed")
+    assert (await env.client.patch("/api/projects/e1", json={"access": "miira"}, headers=coed)).status_code == 403
+    assert (await env.client.patch("/api/projects/e1", json={"access": "alle"}, headers=owner)).status_code == 422
+    r = await env.client.patch("/api/projects/e1", json={"access": "miira"}, headers=owner)
+    assert r.status_code == 200 and r.json()["access"] == "miira" and r.json()["public"] is False
+    row = (await env.db.execute(select(AuditLog).where(AuditLog.action == "project.visibility"))).scalar_one()
+    assert row.details == {"from": "members", "access": "miira", "public": False} and row.actor_sub == "s-t"
+
+    r = await env.client.get("/edge/auth/app", headers=fwd(host))
+    assert r.status_code == 302 and urlparse(r.headers["location"]).path == "/auth/app-login"  # still a login
+    r = await env.client.get(f"/auth/app-login?{q}", headers=outsider)
+    assert r.status_code == 302, r.text
+    guest = await host_cookie(env, host, r.headers["location"])
+    r = await env.client.get("/edge/auth/app", headers=fwd(host, cookie=guest))
+    assert r.status_code == 200, r.text
+    assert r.headers["x-vibe-role"] == "viewer" and unquote(r.headers["x-vibe-name"]) == "Emil Juhl"
+    assert r.headers["x-vibe-user"].startswith("l") and "s-ude" not in r.headers["x-vibe-user"]
+    assert r.headers["x-vibe-classes"] == ""
+
+    # Members keep their Miira identity; the preview stays for editors.
+    r = await env.client.get(f"/auth/app-login?{q}", headers=member_h)
+    r = await env.client.get("/edge/auth/app", headers=fwd(host, cookie=await host_cookie(env, host, r.headers["location"])))
+    assert r.headers["x-vibe-user"] == member["id"] and unquote(r.headers["x-vibe-classes"]) == "7.A"
+    r = await env.client.get("/auth/app-login?project=e1&kind=preview&next=%2F", headers=outsider)
+    assert r.status_code == 403
+
+    # Public: a guest is anonymous like any visitor. The old switch back closes it to members.
+    r = await env.client.patch("/api/projects/e1", json={"access": "public"}, headers=owner)
+    assert r.json()["access"] == "public" and r.json()["public"] is True
+    r = await env.client.get("/edge/auth/app", headers=fwd(host, cookie=guest))
+    assert r.status_code == 200 and "x-vibe-user" not in r.headers
+    r = await env.client.patch("/api/projects/e1", json={"public": False}, headers=owner)
+    assert r.json()["access"] == "members" and r.json()["public"] is False
+    assert (await env.client.get("/edge/auth/app", headers=fwd(host, cookie=guest))).status_code == 403
+
+
+async def test_a_member_from_another_school_uses_the_vibe(env):
+    """Once Miira lists someone from another school (a delingslink, §2a), nothing in
+    SlopTown looks at org_id: the launch token and the member list are enough."""
+    from sloptown.models import User
+
+    from .a_support import sign
+
+    p, owner = await published(env)
+    host = f"{p['slug']}.{APPS}"
+    karen = await env.share("e1", "s-karen", "viewer", name="Karen Berg")
+    claims = {"sub": "s-karen", "name": "Karen Berg", "email": "k@andenskole.dk", "role": "laerer",
+              "org_id": "org-anden-skole", "file_id": "e1", "file_role": "viewer"}
+    r = await env.client.post("/api/auth/launch", json={"launchToken": sign(claims, "sloptown-launch")})
+    assert r.status_code == 200, r.text
+    h = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert (await env.db.get(User, "s-karen")).org_id == "org-anden-skole"
+    r = await env.client.get("/api/projects/e1", headers=h)
+    assert r.status_code == 200 and r.json()["myRole"] == "viewer"
+    r = await env.client.get("/auth/app-login?project=e1&kind=app&next=%2F", headers=h)
+    assert r.status_code == 302, r.text
+    r = await env.client.get("/edge/auth/app", headers=fwd(host, cookie=await host_cookie(env, host, r.headers["location"])))
+    assert r.status_code == 200 and r.headers["x-vibe-user"] == karen["id"]

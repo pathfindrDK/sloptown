@@ -9,6 +9,7 @@ import hashlib
 import json
 import secrets
 import time
+import uuid
 from typing import Any
 from urllib.parse import urlencode
 
@@ -38,7 +39,7 @@ def _identity_claims(u: MiiraUser) -> dict[str, Any]:
         "name": u.name,
         "email": u.email,
         "role": u.role,
-        "org_id": get_settings().org_id,
+        "org_id": u.org,
     }
 
 
@@ -311,8 +312,15 @@ def get_shares(file_id: str, u: MiiraUser = Depends(current_user)) -> dict[str, 
         raise HTTPException(403, "no access")
     return {
         "shares": [s.__dict__ for s in f.shares],
+        # Names of everyone shared with, people from other schools (via a link) included.
+        "names": {s.id: USERS[s.id].name for s in f.shares if s.kind == "user" and s.id in USERS},
         "candidates": {
-            "users": [{"id": x.id, "name": x.name} for x in USERS.values() if x.id != f.owner_id],
+            # Like Miira's Personer picker: the owner's own school only.
+            "users": [
+                {"id": x.id, "name": x.name}
+                for x in USERS.values()
+                if x.id != f.owner_id and x.org == USERS[f.owner_id].org
+            ],
             "classes": [{"id": c.id, "name": c.name} for c in CLASSES.values()],
         },
         "canEdit": f.owner_id == u.id,
@@ -336,10 +344,94 @@ def put_shares(
         known = USERS if s["kind"] == "user" else CLASSES
         if s.get("id") not in known or s.get("id") == f.owner_id:
             raise HTTPException(400, "unknown share target")
+        # Someone from another school joins by link only; the dialog may keep (or drop) them.
+        already = any(x.kind == "user" and x.id == s["id"] for x in f.shares)
+        if s["kind"] == "user" and USERS[s["id"]].org != USERS[f.owner_id].org and not already:
+            raise HTTPException(400, "people from other schools join with a share link")
         shares.append(Share(kind=s["kind"], id=s["id"], role=s["role"]))
     store().set_shares(file_id, shares)
     background.add_task(deliver_access_changed, file_id)
     return {"shares": [s.__dict__ for s in shares]}
+
+
+# --- "Lav en kopi" (§9) ---------------------------------------------------------------
+
+COPY_POLL_SECONDS = 0.5
+COPY_TIMEOUT_SECONDS = 600.0
+
+
+def _clone_token(u: MiiraUser, source: str, target: str, name: str) -> str:
+    """One fresh token per call: 60 s, single use (sign() adds a new jti)."""
+    claims = {"aud": "sloptown-clone", "sub": service_sub(u.id), "org_id": u.org,
+              "source_file_id": source, "target_file_id": target, "name": name}
+    return sign(claims, ttl=60)
+
+
+@app.post("/api/files/{file_id}/copy")
+async def copy_file(file_id: str, fail_after_ready: bool = False, u: MiiraUser = Depends(current_user)) -> JSONResponse:
+    """Miira's side of §9: check who may copy, ask SlopTown, poll, and create the file only
+    once the copy is ready (DELETE it if the file can't be made: `fail_after_ready` acts
+    that out). The person copying owns the new file; no shares come along."""
+    f = _file_or_404(file_id)
+    if u.role != "laerer" or store().role_of(f, u.id) not in ("owner", "editor"):
+        raise HTTPException(403, "only teachers who own or edit the Vibe can copy it")
+    if USERS[f.owner_id].org != u.org:
+        raise HTTPException(403, "copies stay within the school")
+    target, name = str(uuid.uuid4()), f"Kopi af {f.title}"[:200]
+    base = get_settings().studio_backend
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(f"{base}/miira/v1/projects/{file_id}/clone", json={"targetFileId": target, "name": name},
+                              headers={"authorization": f"Bearer {_clone_token(u, file_id, target, name)}"})
+        if r.status_code != 202:
+            return JSONResponse({"error": "clone_refused", "status": r.status_code, "detail": r.text[:300]}, status_code=502)
+        status = r.json()
+        deadline = time.monotonic() + COPY_TIMEOUT_SECONDS
+        while status["status"] == "pending" and time.monotonic() < deadline:
+            await asyncio.sleep(COPY_POLL_SECONDS)
+            r = await client.get(f"{base}/miira/v1/projects/{target}/clone",
+                                 headers={"authorization": f"Bearer {_clone_token(u, file_id, target, name)}"})
+            if r.status_code != 200:
+                return JSONResponse({"error": "clone_status", "status": r.status_code, "detail": r.text[:300]}, status_code=502)
+            status = r.json()
+        if status["status"] != "ready":
+            return JSONResponse({"error": status.get("error", "timeout"), "targetFileId": target}, status_code=502)
+        if fail_after_ready:  # the file record could not be made: give the copy back
+            await client.delete(f"{base}/miira/v1/projects/{target}",
+                                headers={"authorization": f"Bearer {_clone_token(u, file_id, target, name)}"})
+            return JSONResponse({"error": "file_not_created", "targetFileId": target}, status_code=500)
+    copy = store().create_file(u.id, name, file_id=target)
+    return JSONResponse({"id": copy.id, "title": copy.title, "type": "vibe", "content": copy.content}, status_code=201)
+
+
+# --- Share links (§2a) ------------------------------------------------------------
+
+
+@app.post("/api/files/{file_id}/links")
+def create_link(file_id: str, body: dict[str, Any] = Body(default={}), u: MiiraUser = Depends(current_user)) -> dict[str, str]:
+    """A delingslink. Anyone signed in to Miira who opens it gets `role` on this file."""
+    f = _file_or_404(file_id)
+    if f.owner_id != u.id:
+        raise HTTPException(403, "only the owner can share")
+    role = body.get("role", "viewer")
+    if role not in ("viewer", "editor"):
+        raise HTTPException(400, "bad role")
+    token = store().create_link(file_id, role)
+    return {"token": token, "url": f"{get_settings().issuer.rstrip('/')}/share/{token}", "role": role}
+
+
+@app.get("/share/{token}")
+def redeem_link(token: str, request: Request, background: BackgroundTasks) -> RedirectResponse:
+    """Open a delingslink: a live grant on the original Vibe for any school, then the file."""
+    found = store().link(token)
+    if found is None:
+        raise HTTPException(404, "no such share link")
+    uid = request.cookies.get(USER_COOKIE)
+    if uid not in USERS:
+        return RedirectResponse("/", status_code=303)
+    f, role = found
+    if store().redeem(f, uid, role):
+        background.add_task(deliver_access_changed, f.id)
+    return RedirectResponse(f"/files/{f.id}", status_code=303)
 
 
 # --- System admin "Vibe" section (§8) ------------------------------------------

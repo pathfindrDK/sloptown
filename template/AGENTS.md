@@ -20,6 +20,11 @@ This file is owned by the platform. You cannot change it.
 The live preview reloads by itself when you save files. The backend restarts
 by itself when Python files change.
 
+The browser tab shows the Vibe's name: the platform writes it into `<title>` in
+`web/index.html` whenever the teacher (or Miira) names or renames the Vibe. Leave
+that `<title>` alone unless the teacher asks for a different tab text; once you
+change it, the platform stops updating it.
+
 ## Hard rules
 
 1. **Identity, members and AI only through the SDK**: `miira_vibe` (Python) and
@@ -127,7 +132,7 @@ app = setup(FastAPI())          # required: mounts /_vibe/* routes for the front
 | `optional_user` | Dependency → `User` or `None`. The teacher can make the published app **public** (anyone with the link, no login): visitors then have no identity. Use it for routes everyone may use, and never show members' data to `None`. |
 | `require_role("owner" \| "editor" \| "viewer")` | Dependency → `User`, 403 if the role is lower (`owner > editor > viewer`) |
 | `user.has_role("editor")` | Bool check |
-| `await members.list()` | Everyone with access → `[Member(id, name, role, classes, avatarHue)]`, students from shared classes included |
+| `await members.list()` | Everyone with access → `[Member(id, name, role, classes, avatarHue)]`, students from shared classes included. When the teacher lets **everyone with a Miira login** open the app (any school), a `current_user` may be a `viewer` who is not in this list: look people up by `user.id` and keep `user.name`, never assume every user is a member |
 | `await members.get(id)` | One member or `None` |
 | `await members.sync()` | Upserts a `members(id, name, role, classes, avatar_hue, active, synced_at)` table in SQLite; members who lost access get `active = 0` |
 | `@on_members_changed` | Decorator for `async def f(version)`; runs when sharing changes in Miira |

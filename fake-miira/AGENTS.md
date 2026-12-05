@@ -16,12 +16,16 @@ to production.
 | §4 OIDC | `/.well-known/openid-configuration`, `/oidc/authorize` (click a seeded user), `/oidc/token` (code + PKCE S256, `client_credentials` scope `vibe:members`), `/oidc/jwks`, `/oidc/userinfo` |
 | §5 launch token | `POST /api/files/{id}/launch` (RS256, `aud=sloptown-launch`, 120 s, `file_role`) |
 | §6 members | `GET /api/vibe/{file_id}/members` (service bearer token) |
+| §2a share links | share dialog "Kopiér delingslink" → `POST /api/files/{id}/links {role}` (owner) → `{token, url}`; `GET /share/{token}` (signed in) adds a user share on the **original** file for anyone, any school, fires the webhook and opens the file. The people picker (`GET .../shares` `candidates.users`) is the owner's school only, like Miira's; `PUT .../shares` refuses a new person from another school (`400`) but keeps one who came by link (`names` gives their name) |
 | §7 webhook | share dialog → `PUT /api/files/{id}/shares` → signed `POST STUDIO/hooks/miira/access-changed`, 3 attempts with backoff |
+| §9 clone ("Lav en kopi") | drive button per Vibe for teachers who own or edit it → `POST /api/files/{id}/copy`: a fresh clone JWT per call (`aud=sloptown-clone`, 60 s, `sub`, `org_id`, `source_file_id`, `target_file_id` = a new uuid, `name` = "Kopi af …"), `POST STUDIO/miira/v1/projects/{id}/clone`, polls `GET …/clone` until `ready`, then creates the file (owner = the copier, no shares); `failed` → no file; `?fail_after_ready=true` acts out a failed file record and calls `DELETE STUDIO/miira/v1/projects/{target}`. Same school only, like Miira |
 | §8 admin caller | `/admin/vibe` page (system-admin) → `POST /admin/vibe/call` signs an admin JWT (`aud=sloptown-admin`, 60 s) and calls `STUDIO/admin/v1/*` server-side; the page lists every user's SlopTown `sub` for reset/grant |
 
 Seed data (`store.py`): org `org-skole`; teachers Mette Hansen (`u-mette`) and
 Jonas Holm (`u-jonas`); system admin Sanne (`u-admin`); class 7.A (`c-7a`)
-with students Ali, Freja, Noah, Ida. Miira-internal `u-*` ids never leave
+with students Ali, Freja, Noah, Ida. Another school, `org-anden-skole`: teacher Karen
+Berg (`u-karen`) and student Emil Juhl (`u-emil`), reachable only by share link; their
+tokens carry that `org_id`. Miira-internal `u-*` ids never leave
 fake-miira.
 
 ## File map
@@ -33,7 +37,7 @@ fake-miira.
 | `fake_miira/store.py` | users, classes, Vibe files, shares, role resolution, member expansion |
 | `fake_miira/app.py` | all routes |
 | `fake_miira/pages.py` | HTML for login, drive, file (iframe + bridge + share dialog), admin |
-| `tests/test_fake_miira.py` | contract tests (OIDC/PKCE, members, launch, webhook signature + retries, admin JWT) |
+| `tests/test_fake_miira.py` | contract tests (OIDC/PKCE, members, launch, webhook signature + retries, admin JWT, clone calls) |
 | `Containerfile` | image for `sloptown-fake-miira` |
 
 ## Configuration
@@ -52,7 +56,7 @@ fake-miira.
 ## Build, test, run (podman, from the repo root)
 
 ```bash
-# tests (9)
+# tests (11)
 podman run --rm --network host -v $PWD:/src:Z -v sloptown-uv-cache:/root/.cache/uv -w /src/fake-miira \
   -e UV_LINK_MODE=copy -e UV_PROJECT_ENVIRONMENT=/tmp/venv ghcr.io/astral-sh/uv:python3.13-bookworm-slim \
   uv run -q pytest -q -p no:cacheprovider
@@ -66,7 +70,7 @@ podman run -d --name sloptown-fake-miira -p 127.0.0.1:8100:8100 -v sloptown-fake
 ## Invariants
 
 - Same wire formats as the contract: claim names, audiences, TTLs (launch 120 s,
-  admin 60 s), header names, signature format, member fields (no e-mail, no
+  admin 60 s, clone 60 s), header names, signature format, member fields (no e-mail, no
   Miira user id).
 - Pairwise ids are deterministic for a given secret; never expose `u-*` ids.
 - Only teachers create Vibes; only owners change shares; only system admins

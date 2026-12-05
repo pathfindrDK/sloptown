@@ -16,6 +16,7 @@
 //      which sends them through Miira's login and resumes afterwards
 //   6. a klasse share lets an elev open the Vibe inside Miira as a viewer
 //   7. System -> Vibe shows the rollout and reaches SlopTown's admin API
+//   (E2E_MIIRA_CLONE=1) "Lav en kopi" in Redaktion makes a Vibe that opens with the app
 // Fails on uncaught page errors and 5xx from either side. Screenshots go to $OUT.
 const playwright = require("playwright");
 // E2E_BROWSER=webkit|firefox: Safari and Firefox partition or block third-party
@@ -129,6 +130,32 @@ async function createMenuHasVibe(page) {
     await page.screenshot({ path: `${OUT}/miira3-share.png` });
     step("Del in Miira's bar -> Miira's share dialog");
     await page.keyboard.press("Escape");
+
+    // "Lav en kopi" in Redaktion (docs/miira-integration.md §9, miira3 task #1758): a new
+    // Vibe file whose studio opens straight into the editor with the original's app.
+    // Off until miira3 ships the clone call (today it copies the file record, which
+    // points at the original's project); turn on with E2E_MIIRA_CLONE=1.
+    if (process.env.E2E_MIIRA_CLONE === "1") {
+      const name = (await page.locator(".vibe-bar input").first().inputValue().catch(() => "")) || "Ny Vibe";
+      await page.goto(`${MIIRA}/`);
+      await page.getByRole("button", { name: "Redaktion" }).first().click();
+      const row = page.locator(".row", { hasText: name }).first();
+      await row.getByRole("button", { name: "Handlinger" }).click();
+      await page.getByRole("menuitem", { name: /Lav en kopi/ }).click();
+      const copyRow = page.locator(".row", { hasText: `Kopi af ${name}` }).first();
+      await copyRow.waitFor({ timeout: 180000 });
+      await copyRow.dblclick();
+      await page.waitForURL((u) => /#\/file\/[0-9a-f-]{36}/.test(u.toString()) && !u.toString().includes(fileId), { timeout: 30000 });
+      const copyFrame = page.frameLocator('iframe[title^="Vibe"]');
+      await copyFrame.getByText("Forhåndsvisning").first().waitFor({ timeout: 120000 });
+      if (await copyFrame.getByRole("button", { name: /En app/ }).count()) throw new Error("the copy asks what to build: it is empty");
+      await copyFrame.frameLocator("iframe[src*='preview-'], iframe[src*='/_vibe/session']").first()
+        .locator("#root *").first().waitFor({ timeout: 90000 });
+      await page.screenshot({ path: `${OUT}/miira3-copy.png` });
+      step("Lav en kopi in Redaktion: the copy opens in the studio with the app and its preview");
+    } else {
+      step("SKIPPED Lav en kopi: set E2E_MIIRA_CLONE=1 once miira3 calls the clone API (#1758)");
+    }
 
     // A second Vibe, "fra bunden": no preview and no publish, files to download.
     await page.goto(`${MIIRA}/drive/new?type=vibe`);

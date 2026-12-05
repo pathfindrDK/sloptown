@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import {
   Archive,
+  Brain,
   ArchiveRestore,
   ChevronDown,
   ArrowUp,
@@ -20,7 +21,7 @@ import { api } from "../api/client";
 import { LoadingTiles } from "../components/Loading";
 import { imageForAi } from "../lib/imageForAi";
 import { QueuedMessages } from "./QueuedMessages";
-import { ApiError, type ImageAttachment, type Message, type Part, type QueueItem, type Thread, type Upload } from "../api/types";
+import { ApiError, type ImageAttachment, type Message, type Part, type QueueItem, type Thread, type TurnActivity, type Upload } from "../api/types";
 import type { Action, ProjectState } from "../lib/projectState";
 import { useT } from "../lib/i18n";
 import { Menu } from "../components/Menu";
@@ -347,11 +348,7 @@ function Conversation({
         {messages.map((m) => (
           <MessageView key={m.id} message={m} />
         ))}
-        {running && (
-          <div className="conversation__status">
-            <LoadingTiles size="sm" /> {t("chat.running")}
-          </div>
-        )}
+        {running && <TurnStatus activity={state.activity?.threadId === thread?.id ? state.activity : null} />}
       </div>
       <div
         className="composer"
@@ -499,6 +496,54 @@ function Conversation({
   );
 }
 
+/** After this long in one state the status line says that big changes take a while. */
+export const LONG_WAIT_MS = 45_000;
+
+/** The running turn's status line: what the agent is doing, for how long, and when a
+ *  failed model call is retried. A turn can go minutes between visible parts (hidden
+ *  reasoning, a provider retrying); this is what tells the teacher it hasn't stalled. */
+export function TurnStatus({ activity }: { activity: TurnActivity | null }) {
+  const t = useT();
+  const [since, setSince] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  const key = activity ? `${activity.turnId}:${activity.state}:${activity.attempt ?? ""}` : "";
+  useEffect(() => {
+    const start = Date.now();
+    setSince(start);
+    setNow(start);
+  }, [key]);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const secs = Math.max(0, Math.floor((now - since) / 1000));
+  const state = activity?.state;
+  let label = state ? t(`chat.activity.${state}`) : t("chat.running");
+  if (state === "retrying") {
+    label = label.replace("{n}", String(activity?.attempt ?? 1));
+    const at = activity?.retryAt ? Date.parse(activity.retryAt) : NaN;
+    const left = Math.ceil((at - now) / 1000);
+    if (left > 0) label += ` ${t("chat.activity.retryIn").replace("{s}", String(left))}`;
+  }
+  const showTime = state !== "writing" && secs >= 5;
+  return (
+    <div className="conversation__status" role="status" aria-live="polite">
+      <div className="conversation__status-line">
+        <LoadingTiles size="sm" />
+        <span title={state === "retrying" ? activity?.message : undefined}>{label}</span>
+        {showTime && <span className="conversation__status-time">{formatSecs(secs)}</span>}
+      </div>
+      {state !== "writing" && now - since >= LONG_WAIT_MS && (
+        <div className="conversation__status-hint">{t("chat.activity.long")}</div>
+      )}
+    </div>
+  );
+}
+
+function formatSecs(s: number): string {
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} min`;
+}
+
 function MessageView({ message }: { message: Message }) {
   return (
     <div className={`msg msg--${message.role}`}>
@@ -515,6 +560,7 @@ const Markdown = lazy(() => import("../components/Markdown").then((m) => ({ defa
 
 /** `markdown`: the AI writes Markdown; a teacher's own text is shown as typed. */
 function PartView({ part, markdown }: { part: Part; markdown: boolean }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   switch (part.type) {
     case "text":
@@ -531,6 +577,18 @@ function PartView({ part, markdown }: { part: Part; markdown: boolean }) {
       return <img className="msg__image" src={part.url} alt="" />;
     case "upload":
       return <UploadChip part={part} />;
+    case "reasoning":
+      if (!part.text) return null;
+      return (
+        <div className={`tool tool--reasoning tool--${part.status}`}>
+          <button className="tool__head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {part.status === "running" ? <LoadingTiles size="xs" /> : <Brain size={14} />}
+            <span className="tool__title">{t(part.status === "running" ? "chat.reasoning.running" : "chat.reasoning.done")}</span>
+          </button>
+          {open && <div className="tool__body tool__body--prose">{part.text}</div>}
+        </div>
+      );
     case "tool": {
       const Icon = /bash|run|shell|command/i.test(part.tool) ? Terminal : FileText;
       return (

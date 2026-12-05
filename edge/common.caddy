@@ -40,7 +40,9 @@
 		}
 		respond @adminDenied "forbidden" 403
 
-		@cp path /api/* /auth/* /hooks/* /admin/v1/*
+		# /miira/v1/* is Miira's clone API ("Lav en kopi"): Miira's backend only, each call
+		# carrying a single-use Miira-signed JWT; not IP-restricted (docs/miira-integration.md §9).
+		@cp path /api/* /auth/* /hooks/* /admin/v1/* /miira/v1/*
 		reverse_proxy @cp {$CP_UPSTREAM} {
 			# SSE streams (/api/projects/*/events) must not be buffered.
 			flush_interval -1
@@ -50,6 +52,11 @@
 		root * /srv/studio
 		@assets path /assets/*
 		header @assets Cache-Control "public, max-age=31536000, immutable"
+		# Everything else (index.html above all) is rechecked on each load, a 304 when
+		# unchanged. Without a Cache-Control header a browser guesses a freshness of 10% of
+		# the page's age, so after a deploy it kept the old studio for hours.
+		@pages not path /assets/*
+		header @pages ?Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}
@@ -77,6 +84,13 @@
 		@preview header_regexp Host ^preview-
 		@app not header_regexp Host ^preview-
 		request_header @preview X-Vibe-View-As {http.request.cookie.vibe_view_as}
+
+		# An app's pages (a path without a file extension, or .html) are rechecked on each
+		# load unless the app sets its own Cache-Control: a republished app (new title, new
+		# code) must show at once, not after the browser's heuristic guess runs out. Files
+		# with an extension keep whatever the app sends.
+		@appPages path_regexp (/[^/.]*|\.html?)$
+		header @appPages ?Cache-Control "no-cache"
 
 		# One-time code -> host-only session cookie, set by the control plane.
 		@session path /_vibe/session

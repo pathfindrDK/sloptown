@@ -29,8 +29,9 @@ from .db import sessionmaker
 from .errors import ApiError
 from .events import hub
 from .models import Project, Thread, Turn, User
+from .naming import sync_page_title
 from .orchestrator import BuildFailed, get_orchestrator
-from .projects import host_url, is_webapp
+from .projects import host_url, is_webapp, sync_title_now
 from .threads import new_thread, turns
 
 log = logging.getLogger(__name__)
@@ -157,7 +158,13 @@ async def publish(pid: str, body: PublishBody, principal: CurrentPrincipal, db: 
     project, _ = await require_project(db, principal, pid, "editor")
     if await pending_fix(db, pid):
         raise ApiError(409, "publish_pending", "Appen bliver allerede tjekket og udgivet")
-    sha, tar = await export_tree(project, body.sha)
+    # The tab shows the Vibe's name: an app published (or made) before the page title
+    # followed it gets it now. Publishing the newest version then publishes that commit.
+    want = body.sha
+    synced = await sync_title_now(project)
+    if synced and synced.get("changed") and str(synced.get("parent", "")).startswith(body.sha):
+        want = synced["sha"]
+    sha, tar = await export_tree(project, want)
     findings = scan(project, tar)
     if not findings:
         return await release(db, project, principal.sub, sha, tar, request)
@@ -186,6 +193,7 @@ async def after_fix_turn(pid: str, turn_id: str, status: str) -> None:
             attempt = turn.publish_attempt or 1
             if status != "done":
                 raise ApiError(409, "check_stopped", "Udgivelsen blev afbrudt, før AI'en var færdig med at rette appen. Udgiv igen for at prøve forfra.")
+            await sync_page_title(project)  # this turn holds the slot, so directly
             head = await head_sha(project)
             if head is None:
                 raise ApiError(409, "check_stopped", "Der er ingen version at udgive.")

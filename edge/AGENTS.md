@@ -11,13 +11,13 @@ in this directory belongs to the egress proxy (see `control-plane/AGENTS.md`).
 | `Caddyfile` | production: `{$STUDIO_HOST}` and `*.{$APPS_DOMAIN}`; the apps site takes its certificate from the `apps_tls` snippet (`TLS_MODE`) |
 | `Caddyfile.dev` | plain http on :8080 for `studio.sloptown.localhost`, `miira.sloptown.localhost` (→ fake-miira), `*.apps.sloptown.localhost` |
 | `Caddyfile.public` | public *test* on a real domain (`dev-up.sh --public`): Let's Encrypt, fake Miira on `miira.<domain>`, every host behind `gate.py`. Studio and miira hosts use `apps_tls` too, because Caddy treats them as covered by the `*.<domain>` site (in acme mode cp `/edge/tls-ask` approves them); the apex uses `apex_tls` |
-| `gate-on.caddy` / `gate-off.caddy` | the `gate` snippet `Caddyfile.public` imports per `GATE_MODE` (default `on`). On: `forward_auth` to `gate.py` for everything but `/hooks/*` and `/admin/v1/*` (Miira's server calls, which carry their own HMAC/JWT auth). Off: nothing, for a real Miira as IdP (`dev-up.sh` with `SLOPTOWN_MIIRA_ORIGIN`), where a gate cookie would never reach a studio framed by Miira's site |
+| `gate-on.caddy` / `gate-off.caddy` | the `gate` snippet `Caddyfile.public` imports per `GATE_MODE` (default `on`). On: `forward_auth` to `gate.py` for everything but `/hooks/*`, `/admin/v1/*` and `/miira/v1/*` (Miira's server calls, which carry their own HMAC/JWT auth). Off: nothing, for a real Miira as IdP (`dev-up.sh` with `SLOPTOWN_MIIRA_ORIGIN`), where a gate cookie would never reach a studio framed by Miira's site |
 | `tls-acme.caddy` / `tls-file.caddy` | the `apps_tls` and `apex_tls` snippets both Caddyfiles import per `TLS_MODE` (default `acme`). Acme: `tls { on_demand }` for app hosts, Let's Encrypt (50 new certificates per week per domain). File: one wildcard certificate for `*.APPS_DOMAIN` and `APPS_DOMAIN` from `/etc/caddy/tls/{fullchain.pem,priv.pem}` (mounted read-only from `/etc/sloptown/tls`), nothing requested from Let's Encrypt |
 | `legacy-on.caddy` / `legacy-off.caddy` | imported by `Caddyfile` per `LEGACY_MODE` (default `off`). On: sites for `LEGACY_STUDIO_HOST` and `*.LEGACY_APPS_DOMAIN` that only 307 (temporary, so a rollback is instant) to the same path on `STUDIO_HOST` / `<label>.APPS_DOMAIN`. Certificates: `legacy-tls-file.caddy` (old wildcard at `/etc/caddy/tls-legacy`, `LEGACY_TLS_MODE=file`) or `legacy-tls-acme.caddy` (on demand; cp `/edge/tls-ask` vouches via `SLOPTOWN_LEGACY_*`). For the 2026-11 move from `miira-apps.dk` to `apps.miira.dk` |
 | `gate.py` | stdlib password gate for the public test: one login sets a `Domain=<domain>` cookie checked by `forward_auth` on every host (basic auth can't work across subdomains and iframes). `common.caddy` strips its cookie before requests reach apps |
 | `Containerfile` | xcaddy build with `caddy-ratelimit`, the studio SPA from `STUDIO_IMAGE`, the Caddyfiles |
 | `nftables/sloptown.nft` | table `inet sloptown_vibe`: project bridges (`vb*`) may reach only aardvark-dns on the host; temporary chains `*_cve_2026_98432` drop every TCP packet carrying IPv4 options (interim mitigation until the host kernel is fixed; remove then, together with `GODEBUG=multipathtcp=0` in the `Containerfile` and the MPTCP sysctl in `deploy/harden-host.sh`) |
-| `test/validate.sh` | builds the image, `caddy validate`s all three configs (and both with `TLS_MODE=file`), runs the dev config against mocks, and the public config with a self-signed `*.example.test` certificate: every host serves it and no ACME issuance starts (30 checks) |
+| `test/validate.sh` | builds the image, `caddy validate`s all three configs (and both with `TLS_MODE=file`), runs the dev config against mocks, and the public config with a self-signed `*.example.test` certificate: every host serves it and no ACME issuance starts (39 checks) |
 | `test/test_gate.py` | pytest for `gate.py` (tokens, open-redirect guard, login and check flow) |
 | `test/mock.py` | mock control plane (`forward_auth` answers) and echo app |
 
@@ -31,11 +31,20 @@ Miira's session cookie is stripped (`strip_miira_cookie`) from every request the
 proxies to the control plane or a Vibe: studio and apps share Miira's site, and a
 browser may still hold a copy scoped to `.miira.dk`.
 
+
+Caching: the studio's `/assets/*` (hashed) are `immutable`; every other studio response and
+every app page (a path without a file extension, or `.html`) gets `Cache-Control: no-cache`
+unless the upstream set its own (`header ?Cache-Control`). Without it browsers guessed a
+freshness of 10% of the page's age and kept an old studio, or an old app, for hours after a
+deploy or a republish.
+
 ## Routing
 
 Studio host:
-- `/api/* /auth/* /hooks/* /admin/v1/*` → control plane (`flush_interval -1` for SSE).
-  `/admin/v1/*` answers 403 unless the client IP is in `ADMIN_ALLOWED_IPS`.
+- `/api/* /auth/* /hooks/* /admin/v1/* /miira/v1/*` → control plane (`flush_interval -1` for SSE).
+  `/admin/v1/*` answers 403 unless the client IP is in `ADMIN_ALLOWED_IPS`. `/miira/v1/*` (the
+  clone API, `docs/miira-integration.md` §9) has no IP allowlist: every call carries a
+  single-use Miira-signed JWT, and Miira's preview servers must reach it too.
 - Everything else: SPA from `/srv/studio` with `index.html` fallback; `/assets/*` cached immutable.
 - `/edge/*` and `/internal/*` are never proxied from here.
 

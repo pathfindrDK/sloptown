@@ -1,5 +1,5 @@
 // Reducer for the editor's live state, fed by the project SSE stream.
-import type { BudgetStatus, Commit, Message, Part, ProjectEvent, PublishFailure, PublishFixing, Published, QueueItem, Thread } from "../api/types";
+import type { BudgetStatus, Commit, Message, Part, ProjectEvent, ProjectUpdate, PublishFailure, PublishFixing, Published, QueueItem, Thread, TurnActivity } from "../api/types";
 
 /** True while only the platform has committed (template seed, design starter,
  *  platform updates: all `Vibe-Author: SlopTown`, as agentd's
@@ -24,6 +24,8 @@ export type ProjectState = {
   threads: Thread[];
   messages: Record<string, Message[]>; // by thread id
   runningThreadId: string | null;
+  /** What the running turn is doing (null when none runs, or after a reload until it changes). */
+  activity: TurnActivity | null;
   queuedThreadId: string | null;
   queue: QueueItem[];
   queuePaused: boolean;
@@ -36,12 +38,14 @@ export type ProjectState = {
   publishCheck: PublishFixing | null; // the AI is fixing what the check found
   published: Published | null; // the latest project.published
   publishFailure: PublishFailure | null; // the latest publish.failed
+  projectUpdate: ProjectUpdate | null; // the latest project.updated (a new object each time)
 };
 
 export const initialProjectState: ProjectState = {
   threads: [],
   messages: {},
   runningThreadId: null,
+  activity: null,
   queuedThreadId: null,
   queue: [],
   queuePaused: false,
@@ -53,6 +57,7 @@ export const initialProjectState: ProjectState = {
   publishCheck: null,
   published: null,
   publishFailure: null,
+  projectUpdate: null,
 };
 
 export type Action =
@@ -130,11 +135,14 @@ export function projectReducer(state: ProjectState, action: Action): ProjectStat
       return {
         ...state,
         runningThreadId: threadId,
+        activity: { threadId, turnId: action.data.turnId, state: "thinking" },
         queuedThreadId: state.queuedThreadId === threadId ? null : state.queuedThreadId,
         changedFiles: [],
         threads: setThreadStatus(state.threads, threadId, "running"),
       };
     }
+    case "turn.activity":
+      return { ...state, activity: action.data };
     case "message.created": {
       const m = action.data;
       return {
@@ -157,6 +165,7 @@ export function projectReducer(state: ProjectState, action: Action): ProjectStat
       return {
         ...state,
         runningThreadId: state.runningThreadId === threadId ? null : state.runningThreadId,
+        activity: state.activity?.threadId === threadId ? null : state.activity,
         changedFiles: uniq(changedFiles),
         lastCommitSha: commitSha ?? state.lastCommitSha,
         threads: setThreadStatus(state.threads, threadId, "idle"),
@@ -176,6 +185,8 @@ export function projectReducer(state: ProjectState, action: Action): ProjectStat
       return { ...state, publishCheck: null, published: action.data, publishFailure: null };
     case "publish.failed":
       return { ...state, publishCheck: null, publishFailure: action.data };
+    case "project.updated":
+      return { ...state, projectUpdate: { ...action.data } };
     case "ping":
       return state;
     default:

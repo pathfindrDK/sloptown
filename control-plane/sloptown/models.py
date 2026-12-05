@@ -61,6 +61,11 @@ class Project(Base):
     __tablename__ = "projects"
     id: Mapped[str] = mapped_column(String, primary_key=True)  # Miira file id
     title: Mapped[str] = mapped_column(String, default="Ny Vibe")
+    # Who gave the title (naming.py): "default" (nobody yet: the AI names the Vibe after
+    # its first turn), "ai" (the AI did; the studio still has to mirror it to Miira's file
+    # name and then marks it "set"), "set" (a person, or mirrored). Never overwritten
+    # once "set". Rows from before the column are "set", so old Vibes keep their names.
+    title_state: Mapped[str] = mapped_column(String, default="set", server_default="set")
     # "webapp": the template app with preview and publish. "scratch" ("fra bunden"):
     # an empty workspace (Arduino, scripts, plain-HTML apps) whose page, index.html, is
     # published as its files, with an optional server (api/main.py) like a webapp's.
@@ -71,7 +76,9 @@ class Project(Base):
     volume_name: Mapped[str | None] = mapped_column(String, nullable=True)
     network_name: Mapped[str | None] = mapped_column(String, nullable=True)
     image_tag: Mapped[str | None] = mapped_column(String, nullable=True)
-    status: Mapped[str] = mapped_column(String, default="starting")  # starting|ready|stopped|error
+    # starting|ready|stopped|error, or "cloning" while a copy is being made (clones.py):
+    # such a project is invisible (require_project, list) until the copy is complete.
+    status: Mapped[str] = mapped_column(String, default="starting")
     token_seed: Mapped[str | None] = mapped_column(String, nullable=True)  # carried over from the pool slot
     dev_token_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     runtime_token_hash: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -80,6 +87,11 @@ class Project(Base):
     # Public: the published app opens without a Miira login (edge.py answers anonymous
     # visitors with no identity). Owner only; the teacher answers for what the app shows.
     public: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Who opens the published app (owner only), from narrow to wide: "members" (the people
+    # Miira lists), "miira" (anyone signed in with Miira, any school; non-members get
+    # `viewer`), "public" (anyone, no login). `public` above mirrors `app_access == "public"`
+    # so an older control plane reads the same answer.
+    app_access: Mapped[str] = mapped_column(String, default="members", server_default="members")
     description: Mapped[str] = mapped_column(String, default="", server_default="")
     # Design system and colour palette (sloptown.design), mirrored from the Vibe's
     # agentd marker. None: a "fra bunden" project, or a webapp from before design
@@ -92,6 +104,27 @@ class Project(Base):
     last_active_at: Mapped[datetime] = _now()
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class CloneJob(Base):
+    """A copy Miira asked for ("Lav en kopi", docs/miira-integration.md §9). The target id is
+    the idempotency key. The row stays while the copy exists: it is what marks a project as
+    made by the clone API (DELETE and the orphan clean-up only touch those)."""
+
+    __tablename__ = "clone_jobs"
+    target_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_id: Mapped[str] = mapped_column(String, index=True)
+    org_id: Mapped[str] = mapped_column(String, default="")
+    sub: Mapped[str] = mapped_column(String)  # who copies: the copy's owner
+    name: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String, default="pending")  # pending|ready|failed
+    error: Mapped[str | None] = mapped_column(String, nullable=True)  # source_not_found|too_large|storage_failed|internal
+    source_sha: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = _now()
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When Miira's members API first knew the file: from then on it is an ordinary Vibe.
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PoolSlot(Base):

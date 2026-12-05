@@ -8,13 +8,17 @@ import asyncio
 import fnmatch
 import hashlib
 import hmac
+import html
 import io
 import json
 import os
+import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
+import tarfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -22,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi import Path as FastAPIPath
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 WORKSPACE = Path(os.environ.get("VIBE_WORKSPACE", "/workspace"))
 TOKEN = os.environ.get("VIBE_PROJECT_TOKEN", "")
@@ -328,6 +332,8 @@ def restore(body: RestoreIn) -> dict:
 
 class ExportIn(BaseModel):
     sha: str
+    # False: the tree as committed, platform files unchecked (a copy replaces them anyway).
+    check: bool = True
 
 
 def _allowlist() -> set[str]:
@@ -377,7 +383,7 @@ def locked_violations(sha: str) -> list[str]:
 @app.post("/export", dependencies=[Depends(auth)], response_model=None)
 def export(body: ExportIn) -> StreamingResponse | JSONResponse:
     sha = resolve_sha(body.sha)
-    if bad := locked_violations(sha):
+    if body.check and (bad := locked_violations(sha)):
         return JSONResponse({"paths": bad}, status_code=422)
     proc = subprocess.Popen(["git", "archive", "--format=tar", sha], cwd=WORKSPACE, stdout=subprocess.PIPE)
 
@@ -408,10 +414,12 @@ def design() -> tuple[str, str] | None:
 
 def only_platform_commits() -> bool:
     """True while nobody but the platform has changed the workspace (every commit
-    carries `Vibe-Author: SlopTown` and nothing is uncommitted)."""
+    carries `Vibe-Author: SlopTown` and nothing is uncommitted). A copy's first
+    commit ("Kopi af …", `Vibe-Copy-Of`) is the platform's, but holds the work."""
     if has_head():
         for sha in git("rev-list", "HEAD").decode().split():
-            if "Vibe-Author: SlopTown" not in git("log", "-1", "--format=%(trailers:only)", sha).decode():
+            trailers = git("log", "-1", "--format=%(trailers:only)", sha).decode()
+            if "Vibe-Author: SlopTown" not in trailers or "Vibe-Copy-Of:" in trailers:
                 return False
     return not git("status", "--porcelain").strip()
 
@@ -494,6 +502,64 @@ def set_design(body: DesignIn) -> dict:
     return {"style": style, "palette": palette, **(commit or commit_info("HEAD"))}
 
 
+# The page title (the browser tab) follows the Vibe's title. The templates ship "Min
+# Vibe" (template/web/index.html) and "Mit projekt" (template-scratch/index.html); every
+# title the platform writes is recorded as a `Vibe-Title` trailer, so the next one may
+# replace it. Any other <title> was chosen by the agent or the teacher.
+TEMPLATE_TITLES = {"Min Vibe", "Mit projekt"}
+TITLE_TAG = re.compile(r"(<title[^>]*>)(.*?)(</title\s*>)", re.I | re.S)
+
+
+def page_path() -> str:
+    return "index.html" if kind() == "scratch" else "web/index.html"
+
+
+def platform_titles() -> set[str]:
+    if not has_head():
+        return set()
+    out = git("log", "--grep=^Vibe-Title: ", "--format=%(trailers:key=Vibe-Title,valueonly)", check=False)
+    return {line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()}
+
+
+def retitle_page(title: str, platform: set[str]) -> str | None:
+    """Write `title` into the page's <title> (no commit) if the page has the template's
+    title or one in `platform`. None when written, else why not."""
+    target = WORKSPACE / page_path()
+    if not title or not target.is_file() or target.is_symlink():
+        return "no_page"
+    text = target.read_text(encoding="utf-8", errors="replace")
+    m = TITLE_TAG.search(text)
+    if m is None:
+        return "no_title"
+    current = " ".join(html.unescape(m.group(2)).split())
+    if current == title:
+        return "same"
+    if current not in TEMPLATE_TITLES | platform:
+        return "custom"
+    target.write_text(text[: m.start(2)] + html.escape(title, quote=False) + text[m.end(2) :], encoding="utf-8")
+    return None
+
+
+class TitleIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+@app.post("/title", dependencies=[Depends(auth)])
+def set_title(body: TitleIn) -> dict:
+    """Put the Vibe's title in its page's <title> and commit that one file as the
+    platform, but only while the page still has the template's title or one the
+    platform wrote. Never commits anything else."""
+    title = " ".join(body.title.split())
+    path = page_path()
+    if reason := retitle_page(title, platform_titles()):
+        return {"changed": False, "reason": reason, "sha": None}
+    msg = f"Titel: {title}\n\nVibe-Author: SlopTown\nVibe-Title: {title}"
+    git("add", "--", path)
+    git("commit", "-q", "-F", "-", "--", path, input=msg.encode())
+    parent = git("rev-parse", "HEAD^").decode().strip()
+    return {"changed": True, "path": path, "parent": parent, **commit_info("HEAD")}
+
+
 @app.get("/kind", dependencies=[Depends(auth)])
 def get_kind() -> dict:
     return {"kind": kind()}
@@ -534,6 +600,232 @@ def reset_scratch() -> dict:
     git("add", "-A")
     git("commit", "-q", "-F", "-", input=b"Start fra bunden\n\nVibe-Author: SlopTown")
     return {"kind": "scratch", **commit_info("HEAD")}
+
+
+# ---------------------------------------------------------------- copies ("Lav en kopi")
+# The control plane copies a Vibe into a freshly claimed one (docs/miira-integration.md
+# §9): the source answers GET /clone/source (its HEAD, the structure of its databases,
+# the page titles the platform wrote), the copy gets POST /clone/databases (empty
+# databases with that structure) and then POST /clone/files (the tree of that HEAD, from
+# /export, as its one first version). Rows, chat history, uploads and history never move.
+
+CLONE_MAX = int(os.environ.get("VIBE_CLONE_MAX_BYTES", str(2 * 1024**3)))
+SQLITE_MAGIC = b"SQLite format 3\x00"
+DB_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
+SCHEMA_ORDER = {"table": 0, "index": 1, "view": 2, "trigger": 3}
+# Secrets and environment values stay behind: a committed .env is the teacher's key.
+SECRET_FILE = re.compile(r"(^|/)\.env(\.[^/]*)?$")
+SECRET_KEEP = (".env.example", ".env.sample", ".env.template")
+SHA = r"^[0-9a-f]{40,64}$"
+
+
+def data_dir() -> Path:
+    return WORKSPACE / ".data"
+
+
+def sqlite_files() -> list[Path]:
+    """The SQLite databases in the app's /data (top level; -wal/-shm are SQLite's own)."""
+    d = data_dir()
+    if not d.is_dir() or d.is_symlink():
+        return []
+    out = []
+    for p in sorted(d.iterdir()):
+        if p.is_symlink() or not p.is_file() or p.name.endswith(("-wal", "-shm", "-journal")):
+            continue
+        with open(p, "rb") as f:
+            if f.read(16) == SQLITE_MAGIC:
+                out.append(p)
+    return out
+
+
+def db_schema(path: Path) -> dict:
+    """Tables, indexes, views and triggers (SQL only, never a row) and the version pragmas."""
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        conn.execute("BEGIN")  # one snapshot of the schema
+        rows = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid"
+        ).fetchall()
+        user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        application_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        conn.rollback()
+    finally:
+        conn.close()
+    return {
+        "name": path.name, "userVersion": user_version, "applicationId": application_id,
+        "schema": [{"type": t, "name": n, "table": tb, "sql": s} for t, n, tb, s in rows],
+    }
+
+
+@app.get("/clone/source", dependencies=[Depends(auth)])
+def clone_source() -> dict:
+    """What a copy needs besides the files: which commit, the databases' structure and the
+    page titles the platform wrote (so the copy's <title> can follow its new name)."""
+    if not has_head():
+        raise HTTPException(409, "nothing committed")
+    return {
+        "sha": git("rev-parse", "HEAD").decode().strip(),
+        "kind": kind(),
+        "platformTitles": sorted(platform_titles()),
+        "databases": [db_schema(p) for p in sqlite_files()],
+    }
+
+
+class SchemaObject(BaseModel):
+    type: str
+    name: str
+    table: str = ""
+    sql: str
+
+
+class DatabaseIn(BaseModel):
+    name: str = Field(pattern=DB_NAME.pattern)
+    userVersion: int = 0
+    applicationId: int = 0
+    schema_: list[SchemaObject] = Field(default=[], alias="schema")
+
+
+class DatabasesIn(BaseModel):
+    databases: list[DatabaseIn] = Field(default=[], max_length=50)
+
+
+def _clear_dir(d: Path) -> None:
+    for entry in d.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+@app.post("/clone/databases", dependencies=[Depends(auth)])
+def clone_databases(body: DatabasesIn) -> dict:
+    """Empty databases with a source's structure, in place of whatever /data holds.
+    Only in a workspace nobody but the platform has touched (a freshly claimed one)."""
+    if not only_platform_commits():
+        raise HTTPException(409, "project already has work")
+    d = data_dir()
+    d.mkdir(exist_ok=True)
+    _clear_dir(d)  # the pool slot's template app may have made its own tables
+    out = []
+    for db in body.databases:
+        tmp = d / f".{db.name}.clone"
+        tmp.unlink(missing_ok=True)
+        conn = sqlite3.connect(tmp)
+        try:
+            known: set[str] = set()
+            for obj in sorted(db.schema_, key=lambda o: SCHEMA_ORDER.get(o.type, 9)):
+                # A virtual table makes its own shadow tables, which the source lists too.
+                if obj.name in known:
+                    continue
+                conn.execute(obj.sql)
+                known = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+            conn.execute(f"PRAGMA user_version = {int(db.userVersion)}")
+            conn.execute(f"PRAGMA application_id = {int(db.applicationId)}")
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.close()
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(422, f"schema of {db.name}: {e}") from e
+        conn.close()
+        os.replace(tmp, d / db.name)
+        out.append({"name": db.name, "objects": len(known)})
+    return {"databases": out}
+
+
+def _copy_of() -> str | None:
+    if not has_head():
+        return None
+    return parse_trailers(git("log", "-1", "--format=%B", "HEAD").decode()).get("Vibe-Copy-Of")
+
+
+def _prune_empty_dirs() -> None:
+    keep = {".git", ".data", ".opencode", UPLOADS}
+    for root, dirs, _ in os.walk(WORKSPACE, topdown=False):
+        rel = os.path.relpath(root, WORKSPACE)
+        if rel == "." or rel.split(os.sep)[0] in keep or "node_modules" in rel.split(os.sep):
+            continue
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass  # not empty
+
+
+def _copy_member(m: tarfile.TarInfo) -> bool:
+    name = m.name.removeprefix("./")
+    if not name or not (m.isfile() or m.isdir() or m.issym()):
+        return False
+    if is_hidden(name) or (SECRET_FILE.search(name) and not name.endswith(SECRET_KEEP)):
+        return False
+    return True
+
+
+def apply_copy(tar_path: Path, source_sha: str, message: str, titles: list[str], page_title: str) -> dict:
+    with tarfile.open(tar_path) as tar:  # a broken upload fails here, before anything changes
+        members = [m for m in tar.getmembers() if _copy_member(m)]
+        for rel in filter(None, git("ls-files", "-z").decode().split("\0")):
+            if is_hidden(rel):  # the agent's state and the app's data are never the tree's
+                continue
+            p = WORKSPACE / rel
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+        _prune_empty_dirs()
+        # "data" refuses absolute paths, "..", links out of the workspace and device files.
+        tar.extractall(WORKSPACE, members=members, filter="data")
+    for path, src in platform_sources().items():  # this image's platform files, never the source's
+        if src.is_file():
+            write_platform_file(path, src.read_bytes())
+    titles = [" ".join(x.split()) for x in titles if x.strip()]
+    page_title = " ".join(page_title.split())
+    # The copy's name in its page's <title>, in the same one commit (as POST /title would).
+    if page_title and retitle_page(page_title, set(titles)) is None:
+        titles.append(page_title)
+    shutil.rmtree(WORKSPACE / ".git")
+    git("init", "-q", "-b", "main")
+    git("config", "core.fileMode", "false")
+    (WORKSPACE / ".git" / "info").mkdir(parents=True, exist_ok=True)
+    (WORKSPACE / ".git" / "info" / "exclude").write_text(EXCLUDE)
+    git("add", "-A")
+    trailers = ["Vibe-Author: SlopTown", f"Vibe-Copy-Of: {source_sha}"]
+    trailers += [f"Vibe-Title: {x}" for x in dict.fromkeys(titles)]
+    git("commit", "-q", "--allow-empty", "-F", "-", input=f"{message}\n\n{chr(10).join(trailers)}".encode())
+    return commit_info("HEAD")
+
+
+@app.post("/clone/files", dependencies=[Depends(auth)])
+async def clone_files(
+    request: Request,
+    sourceSha: str = Query(pattern=SHA),
+    message: str = Query(min_length=1, max_length=200),
+    title: list[str] = Query(default=[]),
+    pageTitle: str = Query(default="", max_length=120),
+) -> dict:
+    """Replace a freshly claimed workspace's files with a source's tree (raw tar body, as
+    /export gives it) and start its history over with one commit. Platform files come
+    from this image; hidden paths and .env files are skipped. `title` lists the source's
+    platform-written page titles; `pageTitle` (the copy's name) replaces such a title, or
+    the template's, in the page. Idempotent per source sha."""
+    if _copy_of() == sourceSha:
+        return commit_info("HEAD")
+    if not only_platform_commits():
+        raise HTTPException(409, "project already has work")
+    (WORKSPACE / UPLOADS).mkdir(exist_ok=True)
+    _ensure_upload_exclude()
+    tmp = WORKSPACE / UPLOADS / f".clone-{secrets.token_hex(6)}.tar"
+    try:
+        size = 0
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > CLONE_MAX:
+                    raise HTTPException(413, "too_large")
+                f.write(chunk)
+        try:
+            return await asyncio.to_thread(apply_copy, tmp, sourceSha, message, title, pageTitle)
+        except (tarfile.TarError, OSError) as e:
+            raise HTTPException(422, f"bad tree: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- uploads

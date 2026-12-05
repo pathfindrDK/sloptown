@@ -55,9 +55,14 @@ def login_page(params: dict[str, str], users: Iterable[MiiraUser], action: str) 
 
 
 def drive_page(user: MiiraUser, files: list[tuple[VibeFile, str]]) -> str:
+    # "Lav en kopi" (docs/miira-integration.md §9): owners and editors who may create Vibes.
+    can_copy = user.role == "laerer"
     rows = "".join(
         f'<li><b style="flex:1"><a href="/files/{escape(f.id)}">{escape(f.title)}</a></b>'
-        f'<span class=tag>{escape(role)}</span><code class=muted>{escape(f.id)}</code></li>'
+        f'<span class=tag>{escape(role)}</span><code class=muted>{escape(f.id)}</code>'
+        + (f' <button class=copy data-id="{escape(f.id)}">Lav en kopi</button>'
+           if can_copy and role in ("owner", "editor") else "")
+        + "</li>"
         for f, role in files
     ) or "<li class=muted>Ingen Vibes endnu.</li>"
     create = ""
@@ -67,6 +72,13 @@ def drive_page(user: MiiraUser, files: list[tuple[VibeFile, str]]) -> str:
             "document.getElementById('new').onclick=async()=>{const t=prompt('Titel','Ny Vibe');if(t===null)return;"
             "const r=await fetch('/api/files',{method:'POST',headers:{'content-type':'application/json'},"
             "body:JSON.stringify({title:t})});const f=await r.json();location.href='/files/'+f.id}</script>"
+        )
+        create += (
+            "<script>for(const b of document.querySelectorAll('button.copy'))b.onclick=async()=>{"
+            "b.disabled=true;b.textContent='Kopierer …';"
+            "const r=await fetch('/api/files/'+b.dataset.id+'/copy',{method:'POST'});const f=await r.json();"
+            "if(r.ok)location.href='/files/'+f.id;else{b.disabled=false;b.textContent='Lav en kopi';"
+            "alert('Kopien kunne ikke laves: '+(f.detail||f.error||r.status))}}</script>"
         )
     admin = "<p><a class=btn href='/admin/vibe'>System admin · Vibe</a></p>" if user.role == "system-admin" else ""
     return _layout("Drev", f"{create}{admin}<ul class=list>{rows}</ul>", user)
@@ -86,6 +98,7 @@ def file_page(user: MiiraUser, f: VibeFile, role: str, studio_origin: str) -> st
 <dialog id=dlg><h3 style="margin-top:0">Del “{escape(f.title)}”</h3><div id=shares></div>
   <p><select id=target></select> <select id=role><option value=viewer>kan se</option><option value=editor>kan redigere</option></select>
   <button id=add>Tilføj</button></p>
+  <p><button id=mklink>Kopiér delingslink</button> <input id=link readonly size=40 placeholder="Alle med linket og et Miira-login, også fra andre skoler"></p>
   <p style="text-align:right"><button id=cancel>Annuller</button> <button class=primary id=save>Gem</button></p></dialog>
 <script>
 const CFG={cfg};
@@ -113,7 +126,7 @@ function render(){{
   el.innerHTML=state.shares.length?'':'<p class=muted>Ikke delt endnu.</p>';
   state.shares.forEach((s,i)=>{{
     const all=[...state.candidates.users,...state.candidates.classes];
-    const name=(all.find(x=>x.id===s.id)||{{name:s.id}}).name;
+    const name=(all.find(x=>x.id===s.id)||{{name:(state.names||{{}})[s.id]||s.id}}).name;
     const row=document.createElement('div');row.style.cssText='display:flex;gap:8px;align-items:center;margin:4px 0';
     row.innerHTML='<span style="flex:1"></span><span class=tag></span>';
     row.children[0].textContent=(s.kind==='class'?'Klasse ':'')+name;row.children[1].textContent=roleDa[s.role];
@@ -123,12 +136,17 @@ function render(){{
   const t=document.getElementById('target');t.innerHTML='';
   state.candidates.classes.forEach(c=>t.add(new Option('Klasse '+c.name,'class:'+c.id)));
   state.candidates.users.forEach(u=>t.add(new Option(u.name,'user:'+u.id)));
-  ['target','role','add','save'].forEach(id=>document.getElementById(id).disabled=!state.canEdit);
+  ['target','role','add','save','mklink'].forEach(id=>document.getElementById(id).disabled=!state.canEdit);
 }}
 async function openShare(){{state=await (await fetch('/api/files/'+CFG.fileId+'/shares')).json();render();dlg.showModal();}}
 document.getElementById('share').onclick=openShare;
 if(new URLSearchParams(location.search).get('share')==='1')openShare();
 document.getElementById('cancel').onclick=()=>dlg.close();
+document.getElementById('mklink').onclick=async()=>{{
+  const r=await fetch('/api/files/'+CFG.fileId+'/links',{{method:'POST',headers:{{'content-type':'application/json'}},body:JSON.stringify({{role:document.getElementById('role').value}})}});
+  const {{url}}=await r.json();const el=document.getElementById('link');el.value=url;el.select();
+  try{{await navigator.clipboard.writeText(url);}}catch(e){{}}
+}};
 document.getElementById('add').onclick=()=>{{
   const [kind,id]=document.getElementById('target').value.split(':');const role=document.getElementById('role').value;
   state.shares=state.shares.filter(s=>!(s.kind===kind&&s.id===id));state.shares.push({{kind,id,role}});render();

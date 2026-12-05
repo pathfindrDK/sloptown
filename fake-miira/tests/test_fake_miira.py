@@ -228,3 +228,95 @@ def test_deep_links(client):
     r = client.get(f"/drive/file/{fid}", params={"share": 1}, follow_redirects=False)
     assert r.headers["location"] == f"/files/{fid}?share=1"
     assert "openShare()" in client.get(f"/files/{fid}?share=1").text
+
+
+def test_share_link_grants_the_original_vibe_to_another_school(client):
+    """§2a: a delingslink is a live grant on the original file, whatever school the person is from."""
+    login(client, "u-mette")
+    f = client.post("/api/files", json={"title": "Quiz"}).json()
+    shares = client.get(f"/api/files/{f['id']}/shares").json()
+    assert "u-karen" not in {u["id"] for u in shares["candidates"]["users"]}  # the picker is one school
+    r = client.put(f"/api/files/{f['id']}/shares", json={"shares": [{"kind": "user", "id": "u-emil", "role": "viewer"}]})
+    assert r.status_code == 400
+    link = client.post(f"/api/files/{f['id']}/links", json={"role": "viewer"}).json()
+    assert link["url"].endswith("/share/" + link["token"])
+
+    login(client, "u-ali")
+    assert client.post(f"/api/files/{f['id']}/links", json={}).status_code == 403  # owner only
+
+    login(client, "u-emil")
+    assert client.post(f"/api/files/{f['id']}/launch").status_code == 403
+    with respx.mock(assert_all_called=True) as mock:
+        hook = mock.post(f"{STUDIO}/hooks/miira/access-changed").mock(return_value=httpx.Response(204))
+        r = client.get(f"/share/{link['token']}", follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == f"/files/{f['id']}"  # the original, no copy
+        assert json.loads(hook.calls.last.request.content)["fileId"] == f["id"]
+    assert len(client.get("/").text.split(f"/files/{f['id']}")) == 2  # in Emil's drive
+
+    claims = verify(client.post(f"/api/files/{f['id']}/launch").json()["launchToken"], "sloptown-launch", client)
+    assert claims["file_id"] == f["id"] and claims["file_role"] == "viewer" and claims["org_id"] == "org-anden-skole"
+    tok = service_token(client)
+    members = client.get(f"/api/vibe/{f['id']}/members", headers={"authorization": f"Bearer {tok}"}).json()["members"]
+    assert {m["name"]: m["role"] for m in members} == {"Mette Hansen": "owner", "Emil Juhl": "viewer"}
+
+    # Opening it again changes nothing (no second webhook); the owner sees Emil by name and may keep him.
+    with respx.mock(assert_all_called=False) as mock:
+        hook = mock.post(f"{STUDIO}/hooks/miira/access-changed").mock(return_value=httpx.Response(204))
+        assert client.get(f"/share/{link['token']}", follow_redirects=False).status_code == 303
+        assert not hook.called
+    login(client, "u-mette")
+    shares = client.get(f"/api/files/{f['id']}/shares").json()
+    assert shares["names"] == {"u-emil": "Emil Juhl"}
+    with respx.mock:
+        respx.post(f"{STUDIO}/hooks/miira/access-changed").mock(return_value=httpx.Response(204))
+        assert client.put(f"/api/files/{f['id']}/shares", json={"shares": shares["shares"]}).status_code == 200
+    assert client.get("/share/nope", follow_redirects=False).status_code == 404
+
+
+def test_copy_follows_the_clone_contract(client, monkeypatch):
+    """Lav en kopi (§9): a clone token per call, poll until ready, then the file; DELETE if
+    the file can't be made; no file at all when the copy fails."""
+    monkeypatch.setattr(app_module, "COPY_POLL_SECONDS", 0)
+    login(client, "u-mette")
+    src = client.post("/api/files", json={"title": "Quiz"}).json()
+    client.put(f"/api/files/{src['id']}/shares", json={"shares": [{"kind": "class", "id": "c-7a", "role": "viewer"}]})
+    tokens: list[dict] = []
+    answers = iter(["pending", "ready"])
+
+    def record(request):
+        tokens.append(verify(request.headers["authorization"][7:], "sloptown-clone", client))
+        return request
+
+    with respx.mock:
+        start = respx.post(url__regex=rf"^{STUDIO}/miira/v1/projects/{src['id']}/clone$").mock(
+            side_effect=lambda r: (record(r), httpx.Response(202, json={
+                "targetFileId": json.loads(r.content)["targetFileId"], "status": "pending"}))[1])
+        respx.get(url__regex=rf"^{STUDIO}/miira/v1/projects/[^/]+/clone$").mock(
+            side_effect=lambda r: (record(r), httpx.Response(200, json={
+                "targetFileId": r.url.path.split("/")[-2], "status": next(answers)}))[1])
+        r = client.post(f"/api/files/{src['id']}/copy")
+    assert r.status_code == 201, r.text
+    copy = r.json()
+    body = json.loads(start.calls.last.request.content)
+    assert body == {"targetFileId": copy["id"], "name": "Kopi af Quiz"} and copy["title"] == "Kopi af Quiz"
+    assert len(tokens) == 3 and len({t["jti"] for t in tokens}) == 3, "one fresh token per call"
+    for t in tokens:
+        assert t["source_file_id"] == src["id"] and t["target_file_id"] == copy["id"] and t["name"] == "Kopi af Quiz"
+        assert t["sub"] == service_sub("u-mette") and t["org_id"] and t["exp"] - t["iat"] <= 60
+    assert client.get(f"/api/files/{copy['id']}/shares").json()["shares"] == [], "shares stay with the original"
+
+    with respx.mock:
+        respx.post(url__regex=r"/clone$").mock(side_effect=lambda r: httpx.Response(202, json={
+            "targetFileId": json.loads(r.content)["targetFileId"], "status": "ready"}))
+        gone = respx.delete(url__regex=rf"^{STUDIO}/miira/v1/projects/[^/]+$").respond(204)
+        r = client.post(f"/api/files/{src['id']}/copy", params={"fail_after_ready": True})
+        assert r.status_code == 500 and gone.called
+        assert gone.calls.last.request.url.path.endswith(r.json()["targetFileId"])
+        respx.post(url__regex=r"/clone$").mock(side_effect=lambda r: httpx.Response(202, json={
+            "targetFileId": json.loads(r.content)["targetFileId"], "status": "failed", "error": "too_large"}))
+        r = client.post(f"/api/files/{src['id']}/copy")
+        assert r.status_code == 502 and r.json()["error"] == "too_large"
+    assert len([f for f in app_module.store().files.values() if f.title == "Kopi af Quiz"]) == 1
+
+    login(client, "u-ali")
+    assert client.post(f"/api/files/{src['id']}/copy").status_code == 403, "pupils never copy"

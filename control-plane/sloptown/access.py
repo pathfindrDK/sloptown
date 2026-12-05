@@ -41,7 +41,7 @@ async def role_for(db: AsyncSession, principal: Principal, project: Project) -> 
 
 async def require_project(db: AsyncSession, principal: Principal, project_id: str, minimum: str = "viewer") -> tuple[Project, str]:
     project = await db.get(Project, project_id)
-    if project is None:
+    if project is None or project.status == "cloning":  # a copy in the making (clones.py)
         raise not_found("Vibe findes ikke")
     role = await role_for(db, principal, project)
     if role is None:

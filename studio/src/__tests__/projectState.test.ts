@@ -30,6 +30,17 @@ describe("projectReducer", () => {
     expect((s.messages.a[0].parts[1] as { text: string }).text).toBe("hello");
   });
 
+  it("tracks what the running turn is doing and forgets it when the turn ends", () => {
+    let s = projectReducer(base, { event: "turn.started", data: { threadId: "a", turnId: "1" } });
+    expect(s.activity).toEqual({ threadId: "a", turnId: "1", state: "thinking" });
+    s = projectReducer(s, { event: "turn.activity", data: { threadId: "a", turnId: "1", state: "retrying", attempt: 2, retryAt: null } });
+    expect(s.activity?.state).toBe("retrying");
+    s = projectReducer(s, { event: "message.part", data: { threadId: "a", messageId: "m", index: 0, part: { type: "reasoning", text: "Hm", status: "running" } } });
+    expect(s.messages.a[0].parts[0]).toEqual({ type: "reasoning", text: "Hm", status: "running" });
+    s = projectReducer(s, { event: "turn.finished", data: { threadId: "a", turnId: "1", commitSha: null, changedFiles: [], status: "done" } });
+    expect(s.activity).toBeNull();
+  });
+
   it("tracks running, queued and finished turns", () => {
     let s = projectReducer(base, { event: "turn.started", data: { threadId: "a", turnId: "1" } });
     s = projectReducer(s, { event: "turn.queued", data: { threadId: "b", turnId: "2" } });

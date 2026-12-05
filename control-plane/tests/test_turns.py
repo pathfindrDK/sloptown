@@ -22,12 +22,14 @@ class FakeOpenCode:
         self.gates: list[asyncio.Event] = []
         self.prompts: list[dict] = []
         self.aborted = asyncio.Event()
+        self.extra: list[bytes] = []  # events a test adds after the running tool, before the gate
         oc, ad = dev_base(pid, 4096), dev_base(pid, 4097)
         env.mock.post(f"{oc}/session").respond(json={"id": SID, "title": "x"})
         env.mock.patch(f"{oc}/session/{SID}").respond(json={"id": SID})
         env.mock.get(f"{oc}/event").mock(side_effect=self._events)
         env.mock.post(f"{oc}/session/{SID}/prompt_async").mock(side_effect=self._prompt)
         env.mock.post(f"{oc}/session/{SID}/abort").mock(side_effect=self._abort)
+        self.permission = env.mock.post(url__regex=rf"{oc}/permission/[^/]+/reply").respond(204)
         self.commit = env.mock.post(f"{ad}/commit").respond(json={"sha": "c0ffee1", "files": ["web/src/App.tsx"]})
         env.mock.get(f"{oc}/session/{SID}/message").respond(json=[
             {"info": {"id": "m1", "sessionID": SID, "role": "user", "time": {"created": 1_700_000_000_000}},
@@ -60,6 +62,8 @@ class FakeOpenCode:
             yield ev("message.part.updated", part={"id": "s1", "messageID": "a1", "sessionID": SID, "type": "step-start"})
             yield ev("message.part.updated", part={"id": "k1", "messageID": "a1", "sessionID": SID, "type": "tool", "tool": "edit", "callID": "c1",
                                                    "state": {"status": "running", "input": {}, "title": "App.tsx", "time": {"start": 1}}})
+            for e in self.extra:
+                yield e
             done, _ = await asyncio.wait([asyncio.ensure_future(gate.wait()), asyncio.ensure_future(aborted.wait())],
                                          return_when=asyncio.FIRST_COMPLETED)
             if aborted.is_set():
@@ -130,6 +134,62 @@ async def test_turn_queue_commit_and_events(env, monkeypatch):
     assert proj.active_turn_sub is None
     statuses = (await env.db.execute(select(Turn.status).order_by(Turn.created_at))).scalars().all()
     assert statuses == ["done", "done"]
+
+
+async def test_streamed_text_reasoning_and_retry_are_relayed(env, monkeypatch):
+    """OpenCode sends a part's words as deltas and its retries as session.status; the
+    studio gets the growing text and what the agent is doing (turn.activity)."""
+    from sloptown import threads as threads_mod
+    from sloptown.threads import turns
+
+    monkeypatch.setattr(threads_mod, "STREAM_INTERVAL", 0)
+    owner, oc, thread = await setup(env)
+    part = lambda **p: ev("message.part.updated", part={"messageID": "a1", "sessionID": SID, **p})  # noqa: E731
+    delta = lambda pid, d, field="text": ev("message.part.delta", sessionID=SID, messageID="a1",  # noqa: E731
+                                           partID=pid, field=field, delta=d)
+    oc.extra = [
+        part(id="k1", type="tool", tool="edit", callID="c1",
+             state={"status": "completed", "input": {}, "output": "ok", "title": "App.tsx", "time": {"start": 1, "end": 2}}),
+        part(id="s2", type="step-start"),
+        ev("session.status", sessionID=SID, status={"type": "retry", "attempt": 2, "message": "Rate limited", "next": 1_700_000_000_000}),
+        ev("session.status", sessionID=SID, status={"type": "retry", "attempt": 2, "message": "Rate limited", "next": 1_700_000_000_000}),
+        ev("session.status", sessionID=SID, status={"type": "busy"}),
+        part(id="r1", type="reasoning", text="", time={"start": 3}),
+        delta("r1", "Jeg skal "),
+        delta("r1", "gemme lokalt"),
+        part(id="r1", type="reasoning", text="Jeg skal gemme lokalt", time={"start": 3, "end": 4}),
+        part(id="t2", type="text", text="", time={"start": 5}),
+        delta("t2", "Nu "),
+        delta("t2", "gemmer"),
+        delta("t2", "x", field="other"),
+        delta("unknown", "ignored"),
+        part(id="t2", type="text", text="Nu gemmer den i browseren", time={"start": 5, "end": 6}),
+        ev("permission.asked", id="per_1", sessionID=SID, permission="external_directory", patterns=["/tmp/vibe-logs/*"]),
+        ev("permission.asked", id="per_other", sessionID="ses_other", permission="bash", patterns=["x"]),
+    ]
+    await env.client.post(f"/api/threads/{thread['id']}/messages", json={"text": "Gem lokalt"}, headers=owner)
+    await until(lambda: len(oc.gates) == 1 and any(p["part"].get("text") == "Nu gemmer den i browseren" for p in env.events("message.part")))
+    await until(lambda: oc.permission.call_count == 1)
+    oc.gates[0].set()
+    await turns.wait_idle("t1")
+    # An ask nobody can answer would hold the turn until it times out: the control plane allows it once.
+    req = oc.permission.calls[0].request
+    assert req.url.path.endswith("/permission/per_1/reply") and json.loads(req.content) == {"reply": "once"}
+    assert oc.permission.call_count == 1  # another session's ask is not ours to answer
+
+    parts = env.events("message.part")
+    # a1's parts: t1 (0), the edit tool (1), r1 (2, on its first words), t2 (3)
+    t2 = [p for p in parts if p["part"]["type"] == "text" and p["index"] == 3]
+    assert [p["part"]["text"] for p in t2] == ["", "Nu ", "Nu gemmer", "Nu gemmer den i browseren"]
+    reasoning = [p for p in parts if p["part"]["type"] == "reasoning"]
+    # The empty start isn't shown; the part gets its index on its first words.
+    assert [(p["index"], p["part"]["text"], p["part"]["status"]) for p in reasoning] == [
+        (2, "Jeg skal ", "running"), (2, "Jeg skal gemme lokalt", "running"), (2, "Jeg skal gemme lokalt", "done")]
+    states = [(a["state"], a.get("attempt")) for a in env.events("turn.activity")]
+    assert states[:6] == [("thinking", None), ("tool", None), ("thinking", None), ("retrying", 2), ("thinking", None), ("writing", None)]
+    retry = next(a for a in env.events("turn.activity") if a["state"] == "retrying")
+    assert retry["message"] == "Rate limited" and retry["retryAt"].startswith("2023-11-14")
+    assert all(a["threadId"] == thread["id"] and a["turnId"] for a in env.events("turn.activity"))
 
 
 async def test_stop_running_turn(env):
@@ -390,3 +450,100 @@ async def test_upload_errors_and_access(env):
     await env.share("t1", "s-v", "viewer")
     viewer = await env.user("s-v", role="elev")
     assert (await env.client.post("/api/projects/t1/uploads?name=x.zip", content=b"PK", headers=viewer)).status_code == 403
+
+
+async def unnamed(env, pid):
+    """A Vibe started without a name (titleState "default"), its OpenCode and the egress."""
+    from sloptown.config import get_settings
+
+    owner = await env.user("s-t")
+    env.miira.share(pid, "s-t", "owner", name="Mette")
+    p = (await env.client.post("/api/projects", json={"fileId": pid}, headers=owner)).json()
+    assert p["title"] == "Ny Vibe" and p["titleState"] == "default"
+    oc = FakeOpenCode(env, pid)
+    thread = (await env.client.post(f"/api/projects/{pid}/threads", json={"title": "Quiz"}, headers=owner)).json()
+    egress = env.mock.post(get_settings().egress_url_for_containers + "/v1/chat/completions")
+    return owner, oc, thread, egress
+
+
+async def one_turn(env, oc, owner, thread, text):
+    from sloptown.threads import turns
+
+    n = len(oc.gates)
+    await env.client.post(f"/api/threads/{thread['id']}/messages", json={"text": text}, headers=owner)
+    await until(lambda: len(oc.gates) == n + 1)
+    oc.gates[n].set()
+    await turns.wait_idle(thread["projectId"])
+
+
+async def test_the_first_turn_names_an_unnamed_vibe_once(env):
+    from sqlalchemy import select
+
+    from sloptown.config import get_settings
+    from sloptown.models import AuditLog, Project
+    from sloptown.tokens import dev_token
+
+    owner, oc, thread, egress = await unnamed(env, "nm1")
+    egress.respond(json={"choices": [{"message": {"role": "assistant", "content": '"Brøkquiz for 5.a."'}}]})
+    await one_turn(env, oc, owner, thread, "Lav en quiz om brøker til 5.a")
+
+    row = await env.db.get(Project, "nm1")
+    await env.db.refresh(row)
+    req = egress.calls[0].request
+    assert req.headers["authorization"] == f"Bearer {dev_token(row.token_seed)}"
+    body = json.loads(req.content)
+    assert body["model"] == get_settings().agent_small_model
+    assert body["messages"][-1] == {"role": "user", "content": "Lav en quiz om brøker til 5.a"}
+
+    p = (await env.client.get("/api/projects/nm1", headers=owner)).json()
+    assert p["title"] == "Brøkquiz for 5.a" and p["titleState"] == "ai"
+    assert p["slug"].startswith("ny-vibe-") and p["slugMatchesTitle"] is False  # the host stays
+    assert env.events("project.updated")[-1] == {"title": "Brøkquiz for 5.a", "titleState": "ai", "slugMatchesTitle": False}
+    audit = (await env.db.execute(select(AuditLog).where(AuditLog.action == "project.rename"))).scalar_one()
+    assert audit.actor_kind == "system" and audit.details == {"from": "Ny Vibe", "to": "Brøkquiz for 5.a", "by": "ai"}
+
+    # The tab follows: agentd /title after the naming, still inside the turn's slot.
+    assert json.loads(env.mock.routes["agentd-title"].calls.last.request.content) == {"title": "Brøkquiz for 5.a"}
+
+    await one_turn(env, oc, owner, thread, "Gør den blå")
+    assert egress.call_count == 1
+
+
+async def test_a_title_the_teacher_set_is_never_replaced(env):
+    owner, oc, thread, egress = await unnamed(env, "nm2")
+    egress.respond(json={"choices": [{"message": {"content": "Noget andet"}}]})
+    await env.client.post(f"/api/threads/{thread['id']}/messages", json={"text": "Lav en ugeplan"}, headers=owner)
+    await until(lambda: len(oc.gates) == 1)
+    # Renamed (in the studio or in Miira) while the first turn runs.
+    await env.client.patch("/api/projects/nm2", json={"title": "Min ugeplan"}, headers=owner)
+    oc.gates[0].set()
+    from sloptown.threads import turns
+
+    await turns.wait_idle("nm2")
+    assert egress.call_count == 0
+    assert (await env.client.get("/api/projects/nm2", headers=owner)).json()["title"] == "Min ugeplan"
+
+
+async def test_naming_that_fails_leaves_the_title_and_tries_again(env):
+    import httpx
+
+    owner, oc, thread, egress = await unnamed(env, "nm3")
+    egress.mock(side_effect=[
+        httpx.Response(429, json={"error": {"type": "budget_exceeded"}}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "Ugeplan"}}]}),
+    ])
+    await one_turn(env, oc, owner, thread, "Lav en ugeplan")
+    p = (await env.client.get("/api/projects/nm3", headers=owner)).json()
+    assert p["title"] == "Ny Vibe" and p["titleState"] == "default"
+    await one_turn(env, oc, owner, thread, "Med farver")
+    assert (await env.client.get("/api/projects/nm3", headers=owner)).json()["title"] == "Ugeplan"
+
+
+async def test_clean_title():
+    from sloptown.naming import clean_title
+
+    assert clean_title('Navn: "Brøkquiz for 5.a."') == "Brøkquiz for 5.a"
+    assert clean_title("**Ugeplan**\nEn app til ugeplaner") == "Ugeplan"
+    assert clean_title("  \n ") is None
+    long = clean_title("ord " * 40)
+    assert long is not None and len(long) <= 60 and not long.endswith(" ")

@@ -58,6 +58,8 @@ export function ProjectPage({ pid, mode, basePath }: { pid: string; mode: Mode; 
         onCreated={(p) => {
           setNotStarted(false);
           setProject(p);
+          // The name typed on the start screen becomes Miira's file name too.
+          if (p.titleState === "set") shell.titleChanged(p.id, p.title);
         }}
       />
     );

@@ -95,10 +95,15 @@ r=$(c -i -H 'Host: studio.sloptown.localhost:8080' $E/projects/abc)
 # matches the placeholder (id=root) and a real studio build (id="root")
 check "studio SPA fallback serves index.html" '[[ "$r" =~ \<div\ id=\"?root ]]'
 check "studio CSP frame-ancestors" '[[ "$r" == *"frame-ancestors '"'"'self'"'"' http://miira.sloptown.localhost:8080"* ]]'
+check "studio pages are rechecked on every load" '[[ "${r,,}" == *"cache-control: no-cache"* ]]'
+r=$(c -I -H 'Host: studio.sloptown.localhost:8080' $E/assets/index-abc.js)
+check "studio assets stay cached" '[[ "${r,,}" == *"immutable"* && "${r,,}" != *"no-cache"* ]]'
 r=$(c -H 'Host: studio.sloptown.localhost:8080' $E/api/me)
 check "studio /api proxied to control plane" '[[ "$r" == *"\"cp\": \"/api/me\""* ]]'
 r=$(c -o /dev/null -w '%{http_code}' -H 'Host: studio.sloptown.localhost:8080' $E/admin/v1/budget-settings)
 check "admin API 403 from non-allowlisted IP" '[[ "$r" == 403 ]]'
+r=$(c -H 'Host: studio.sloptown.localhost:8080' $E/miira/v1/projects/abc/clone)
+check "clone API proxied to control plane (no IP allowlist)" '[[ "$r" == *"\"cp\": \"/miira/v1/projects/abc/clone\""* ]]'
 r=$(c -H 'Host: studio.sloptown.localhost:8080' $E/internal/images/rolled)
 check "/internal not proxied from studio host" '[[ "$r" != *"\"cp\""* ]]'
 
@@ -114,6 +119,14 @@ check "role comes from cp" '[[ "$r" == *"\"x-vibe-role\": \"viewer\""* ]]'
 check "edge secret passed to app" '[[ "$r" == *"\"x-vibe-edge-secret\": \"edge-secret\""* ]]'
 check "X-Vibe-Upstream not leaked to app" '[[ "$r" != *"x-vibe-upstream"* ]]'
 check "X-Sloptown-* stripped" '[[ "$r" != *"x-sloptown-internal"* ]]'
+check "app pages are rechecked on every load" '[[ "${r,,}" == *"cache-control: no-cache"* ]]'
+r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' $E/index.html)
+check "an app's .html is rechecked too" '[[ "${r,,}" == *"cache-control: no-cache"* ]]'
+r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' $E/assets/app-1a2b.js)
+check "app files with an extension keep the app's caching" '[[ "${r,,}" != *"cache-control"* ]]'
+r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' $E/own-cache)
+check "an app's own Cache-Control wins" '[[ "${r,,}" == *"cache-control: max-age=60"* && "${r,,}" != *"no-cache"* ]]'
+r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' $E/hello)
 check "app CSP frame-ancestors" '[[ "$r" == *"frame-ancestors http://studio.sloptown.localhost:8080 http://miira.sloptown.localhost:8080"* ]]'
 r=$(c -H 'Host: preview-myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_view_as=viewer' -H 'X-Vibe-View-As: owner' $E/)
 check "preview uses /edge/auth/preview and view-as cookie" '[[ "$r" == *"\"x-vibe-user\": \"dev-viewer\""* ]]'

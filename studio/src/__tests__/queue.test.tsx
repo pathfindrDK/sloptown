@@ -57,7 +57,7 @@ describe("QueuedMessages", () => {
   it("offers send now, edit and delete for each waiting message", () => {
     const m = item("a", "Gør knapperne større");
     const h = renderQueue([m]);
-    fireEvent.click(screen.getByRole("button", { name: /Send nu/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Afbryd og send/ }));
     expect(h.onSendNow).toHaveBeenCalledWith(m);
     fireEvent.click(screen.getByRole("button", { name: "Slet" }));
     expect(h.onDelete).toHaveBeenCalledWith(m);

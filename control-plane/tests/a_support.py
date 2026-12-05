@@ -98,6 +98,10 @@ async def env(db):
         mock.post(url__regex=r"^http://fake-vibe-dev-[^/]+:4097/design$", name="agentd-design").mock(
             side_effect=_design_echo
         )
+        # The page title (naming.sync_page_title): unchanged unless a test says otherwise.
+        mock.post(url__regex=r"^http://fake-vibe-dev-[^/]+:4097/title$", name="agentd-title").respond(
+            json={"changed": False, "reason": "same", "sha": None}
+        )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://studio.test") as c:
             yield Env(c, db, fm, orch, mock, published)
     events.hub.publish = original  # type: ignore[method-assign]

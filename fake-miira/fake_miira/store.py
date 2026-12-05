@@ -5,6 +5,7 @@ SlopTown uses pairwise ids from tokens.py.
 """
 
 import json
+import secrets
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -21,6 +22,15 @@ class MiiraUser:
     name: str
     email: str
     role: str  # laerer|elev|admin|system-admin
+    org_id: str = ""  # empty: the default school (FAKE_MIIRA_ORG_ID)
+
+    @property
+    def org(self) -> str:
+        return self.org_id or get_settings().org_id
+
+
+# A second school: people Mette can only reach with a share link, like in Miira.
+OTHER_ORG = "org-anden-skole"
 
 
 @dataclass(frozen=True)
@@ -40,6 +50,8 @@ USERS: dict[str, MiiraUser] = {
         MiiraUser("u-freja", "Freja Nielsen", "freja@elev.skole.dk", "elev"),
         MiiraUser("u-noah", "Noah Larsen", "noah@elev.skole.dk", "elev"),
         MiiraUser("u-ida", "Ida Pedersen", "ida@elev.skole.dk", "elev"),
+        MiiraUser("u-karen", "Karen Berg", "karen@andenskole.dk", "laerer", OTHER_ORG),
+        MiiraUser("u-emil", "Emil Juhl", "emil@elev.andenskole.dk", "elev", OTHER_ORG),
     ]
 }
 
@@ -63,6 +75,9 @@ class VibeFile:
     title: str
     owner_id: str
     shares: list[Share] = field(default_factory=list)
+    # Share links: [{"token", "role"}]. Redeeming one adds a user share on THIS file,
+    # whatever school the person is from (docs/miira-integration.md §2a), never a copy.
+    links: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def content(self) -> dict[str, str]:
@@ -97,9 +112,9 @@ class Store:
 
     # files -----------------------------------------------------------------
 
-    def create_file(self, owner_id: str, title: str) -> VibeFile:
+    def create_file(self, owner_id: str, title: str, file_id: str | None = None) -> VibeFile:
         with self._lock:
-            f = VibeFile(id=uuid.uuid4().hex[:20], title=title or "Ny Vibe", owner_id=owner_id)
+            f = VibeFile(id=file_id or uuid.uuid4().hex[:20], title=title or "Ny Vibe", owner_id=owner_id)
             self.files[f.id] = f
             self._save()
             return f
@@ -113,6 +128,31 @@ class Store:
         with self._lock:
             self.files[file_id].shares = shares
             self._save()
+
+    def create_link(self, file_id: str, role: str) -> str:
+        with self._lock:
+            token = secrets.token_urlsafe(16)
+            self.files[file_id].links.append({"token": token, "role": role})
+            self._save()
+            return token
+
+    def link(self, token: str) -> tuple[VibeFile, str] | None:
+        for f in self.files.values():
+            for link in f.links:
+                if secrets.compare_digest(link["token"], token):
+                    return f, link["role"]
+        return None
+
+    def redeem(self, f: VibeFile, user_id: str, role: str) -> bool:
+        """Grant `user_id` `role` on the original file. False if they already had as much."""
+        with self._lock:
+            have = self.role_of(f, user_id)
+            if have and ROLE_RANK[have] >= ROLE_RANK[role]:
+                return False
+            f.shares = [s for s in f.shares if not (s.kind == "user" and s.id == user_id)]
+            f.shares.append(Share(kind="user", id=user_id, role=role))
+            self._save()
+            return True
 
     def role_of(self, f: VibeFile, user_id: str) -> str | None:
         if f.owner_id == user_id:

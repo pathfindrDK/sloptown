@@ -47,7 +47,10 @@ class CP(BaseHTTPRequestHandler):
 class App(CP):
     def do_GET(self):
         body = json.dumps({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
-        self.reply(200, {"Content-Type": "application/json"}, body)
+        headers = {"Content-Type": "application/json"}
+        if self.path.startswith("/own-cache"):  # an app that sets its own caching
+            headers["Cache-Control"] = "max-age=60"
+        self.reply(200, headers, body)
 
 
 role = sys.argv[1]
