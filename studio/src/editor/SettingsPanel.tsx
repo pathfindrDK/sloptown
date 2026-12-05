@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import type { IconState } from "../lib/embedBridge";
 import { CircleStop, ExternalLink, Globe, ImagePlus, Link2, Lock, LogIn } from "lucide-react";
 import { api } from "../api/client";
-import { ApiError, type AppAccess, type Project } from "../api/types";
+import { ApiError, usesPalette, type AppAccess, type Project } from "../api/types";
 import { DesignPreview } from "../components/DesignPreview";
 import { ConfirmModal } from "../components/Modal";
 import { Select } from "../components/Select";
@@ -96,7 +96,8 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
   // hand the teacher a prompt to send (a normal turn on their budget).
   const changeStyle = async (style: string) => {
     setPendingStyle(null);
-    if (await save({ style })) onAskAi(t("settings.stylePrompt").replace("{style}", styleName(style)));
+    const none = !usesPalette(catalog?.styles.find((s) => s.id === style));
+    if (await save({ style })) onAskAi(t(none ? "settings.stylePromptNone" : "settings.stylePrompt").replace("{style}", styleName(style)));
   };
 
   return (
@@ -132,6 +133,7 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
                 onChange={(style) => style !== (project.style ?? "miira") && setPendingStyle(style)}
               />
             </div>
+            {usesPalette(catalog.styles.find((s) => s.id === (project.style ?? "miira"))) && (
             <div className="settings__field">
               <span className="settings__label">{t("settings.palette")}</span>
               <Select
@@ -144,6 +146,7 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
                 onChange={(palette) => palette && palette !== project.palette && save({ palette })}
               />
             </div>
+            )}
           </div>
         </section>
       )}
@@ -151,7 +154,9 @@ export function SettingsPanel({ project, onChange, onAskAi, onUnpublish }: Props
       {pendingStyle && (
         <ConfirmModal
           title={t("settings.styleConfirmTitle")}
-          body={t("settings.styleConfirmBody").replace("{style}", styleName(pendingStyle))}
+          body={t(
+            usesPalette(catalog?.styles.find((s) => s.id === pendingStyle)) ? "settings.styleConfirmBody" : "settings.styleConfirmBodyNone",
+          ).replace("{style}", styleName(pendingStyle))}
           confirmLabel={t("settings.styleConfirm")}
           busy={saving}
           onConfirm={() => changeStyle(pendingStyle)}

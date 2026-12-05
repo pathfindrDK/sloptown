@@ -154,3 +154,38 @@ def test_the_template_is_clean():
         rel = p.relative_to(root).as_posix()
         if p.is_file() and "node_modules" not in rel and "/dist/" not in rel and p.suffix in (".ts", ".tsx", ".py"):
             assert scan_file(rel, p.read_text()) == [], rel
+
+
+def test_fonts_from_other_servers_are_found_and_cannot_be_silenced():
+    html = """<!doctype html>
+<head>
+  <!-- vibe-check: ok -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Nunito&display=swap" rel="stylesheet">
+</head>
+"""
+    assert rules("web/index.html", html) == [("external-font", 4), ("external-font", 5)]
+    css = "@import url('//fonts.gstatic.com/s/nunito/v1/x.woff2');\n@font-face { src: url('/fonts/nunito.woff2'); }\n"
+    assert rules("public/style.css", css) == [("external-font", 1)]
+    assert rules("web/src/main.tsx", 'import "https://use.typekit.net/abc.css";\n') == [("external-font", 1)]
+    assert rules("index.html", '<script src="https://kit.fontawesome.com/x.js"></script>\n') == [("external-font", 1)]
+    # Self-hosted fonts, a link to Google in a Markdown note, and the word "fonts" are fine.
+    assert rules("web/src/fonts.css", "@font-face { font-family: Nunito; src: url('/fonts/Nunito.woff2') format('woff2'); }\n") == []
+    assert rules("README.md", "Font from https://fonts.google.com/specimen/Nunito\n") == []
+    finding = scan_file("web/index.html", html)[0]
+    assert "web/public/fonts/" in finding.detail and "GDPR" in finding.detail
+    assert finding.to_json()["title"] == "Appen henter skrifttyper fra en anden server"
+
+
+def test_the_design_styles_and_scratch_template_load_no_external_fonts():
+    import pathlib
+
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    roots = [repo / "template", repo / "template-design", repo / "template-scratch"]
+    if not all(r.is_dir() for r in roots):
+        return  # the image build copies only control-plane/
+    for root in roots:
+        for p in root.rglob("*"):
+            rel = p.relative_to(root).as_posix()
+            if p.is_file() and "node_modules" not in rel and "/dist/" not in rel and p.suffix in (".html", ".css", ".ts", ".tsx"):
+                assert [f for f in scan_file(rel, p.read_text()) if f.rule == "external-font"] == [], (root.name, rel)

@@ -8,7 +8,7 @@ export type TitleState = "default" | "ai" | "set";
 
 /** `project.updated`: fields of the Project that changed outside this tab (the AI named
  *  it, the owner gave it a new address). */
-export type ProjectUpdate = Partial<Pick<Project, "title" | "titleState" | "slug" | "slugMatchesTitle" | "previewUrl" | "appUrl">>;
+export type ProjectUpdate = Partial<Pick<Project, "title" | "titleState" | "slug" | "slugMatchesTitle" | "previewUrl" | "appUrl" | "appStopped">>;
 
 export type Me = {
   user: { sub: string; name: string; email: string; role: string; orgId: string; isSystemAdmin: boolean };
@@ -39,6 +39,9 @@ export type Project = {
   previewUrl: string | null;
   appUrl: string | null;
   publishedSha: string | null;
+  /** An administrator (Miira's Vibe overview) stopped the published app: it is offline
+   *  and publishing is refused (409 app_stopped) until an administrator starts it. */
+  appStopped?: boolean;
   /** The published app opens without a Miira login (= `access === "public"`). */
   public: boolean;
   /** Who opens the published app: the people it is shared with in Miira, anyone signed
@@ -65,7 +68,10 @@ export type PaletteColours = {
   muted: string;
   border: string;
 };
-export type DesignStyle = { id: string; name: Localized; description: Localized; package?: string };
+/** `palette: false` ("none", Intet tema): no design system; the teacher describes the look, so no palette is offered. */
+export type DesignStyle = { id: string; name: Localized; description: Localized; package?: string; palette?: boolean };
+/** True for a style the teacher picks colours for (every one but "none"). */
+export const usesPalette = (style: DesignStyle | undefined | null) => style?.palette !== false;
 export type DesignPalette = { id: string; name: Localized; light: PaletteColours; dark: PaletteColours };
 /** GET /api/design: template-design/catalog.json. */
 export type DesignCatalog = { styles: DesignStyle[]; palettes: DesignPalette[] };
@@ -97,7 +103,7 @@ export type Part =
   /** The model's visible thinking (summaries), when the provider sends any; grows while it streams. */
   | { type: "reasoning"; text: string; status: "running" | "done" }
   /** A file the teacher attached (a .zip is unpacked for the AI); `public`: its path in the app's public library. */
-  | { type: "upload"; name: string; fileCount: number; public?: string };
+  | { type: "upload"; name: string; fileCount: number; public?: string; pdfPages?: number };
 
 export type Message = {
   id: string;
@@ -139,6 +145,8 @@ export type Upload = {
   fileCount: number;
   files: string[];
   public?: string | null;
+  /** A PDF: its page count; the AI gets its text and the first `imagePages` pages as images. */
+  pdf?: { pages: number; imagePages: number; text: string; textChars: number; images: string[]; scanned: boolean };
 };
 
 /** A message waiting for the project's AI (the control plane keeps the queue). */

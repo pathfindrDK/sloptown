@@ -492,12 +492,13 @@ def set_design(body: DesignIn) -> dict:
         if path in (PALETTE_TARGET, *DESIGN_TARGETS.values()):
             write_platform_file(path, src.read_bytes())
     s_name, p_name = styles[style]["name"]["da"], palettes[palette]["name"]["da"]
+    themed = styles[style].get("palette", True)  # "none": the teacher describes the look
     if body.starter:
-        msg = f"Start med {s_name} og farverne {p_name}"
+        msg = f"Start med {s_name} og farverne {p_name}" if themed else "Start uden tema"
     elif current and current[0] == style:
         msg = f"Farver: {p_name}"
     else:
-        msg = f"Design: {s_name} med farverne {p_name}"
+        msg = f"Design: {s_name} med farverne {p_name}" if themed else "Design: intet tema"
     commit = _commit(msg, {"Vibe-Author": "SlopTown"})
     return {"style": style, "palette": palette, **(commit or commit_info("HEAD"))}
 
@@ -834,7 +835,12 @@ async def clone_files(
 # published; the agent reads them there and copies what the project needs.
 
 UPLOADS = ".uploads"
-UPLOAD_MAX = 25 * 1024 * 1024  # bytes sent
+UPLOAD_MAX = 25 * 1024 * 1024  # bytes sent (a PDF may be PDF_MAX)
+PDF_MAX = 50 * 1024 * 1024
+PDF_PAGE_IMAGES = 20  # pages rendered as images for the agent (the text covers every page)
+PDF_IMAGE_PX = 1200  # longest side of a page image
+PDF_TOOL_TIMEOUT = 90  # s per poppler call
+PDF_TOOL_MEMORY = 1024 * 1024 * 1024  # address space of a poppler process
 UNPACKED_MAX = 200 * 1024 * 1024  # bytes after unpacking a zip
 ENTRIES_MAX = 2000
 UPLOAD_SKIP = ("__MACOSX", ".DS_Store", "Thumbs.db", "desktop.ini")
@@ -905,16 +911,84 @@ def _manifest(uid: str) -> dict:
     return json.loads(f.read_text())
 
 
+# PDFs: the agent gets the text of every page and the first PDF_PAGE_IMAGES pages as
+# images (figures, tables, layout, scans). Both are made once, at upload, with poppler
+# (pdfinfo, pdftotext, pdftoppm) in a child process with a time and memory limit, so a
+# broken or hostile PDF fails the upload with a clear error instead of a turn.
+
+def _limit_child() -> None:  # pragma: no cover - runs in the child
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (PDF_TOOL_MEMORY, PDF_TOOL_MEMORY))
+    resource.setrlimit(resource.RLIMIT_CPU, (PDF_TOOL_TIMEOUT, PDF_TOOL_TIMEOUT))
+
+
+def _poppler(args: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(args, capture_output=True, timeout=PDF_TOOL_TIMEOUT, preexec_fn=_limit_child,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"})
+    except subprocess.TimeoutExpired:
+        raise HTTPException(400, "pdf_timeout")
+    except FileNotFoundError:
+        raise HTTPException(500, "pdf_tools_missing")
+
+
+def _pdf(dest: Path, name: str) -> dict:
+    """Text and page images of `dest/name` → the manifest's `pdf` entry."""
+    src = dest / name
+    info = _poppler(["pdfinfo", str(src)])
+    out = info.stdout.decode("utf-8", "replace") + info.stderr.decode("utf-8", "replace")
+    if info.returncode != 0:
+        if "Incorrect password" in out or "encrypted" in out.lower():
+            raise HTTPException(400, "encrypted_pdf")
+        raise HTTPException(400, "bad_pdf")
+    m = re.search(r"^Pages:\s+(\d+)", out, re.M)
+    pages = int(m.group(1)) if m else 0
+    if pages < 1:
+        raise HTTPException(400, "bad_pdf")
+    stem = PurePosixPath(name).stem or "dokument"
+    text_name = f"{stem}.txt"
+    txt = _poppler(["pdftotext", "-enc", "UTF-8", str(src), str(dest / text_name)])
+    if txt.returncode != 0:
+        if b"Incorrect password" in txt.stderr or b"Copying of text from this document is not allowed" in txt.stderr:
+            raise HTTPException(400, "encrypted_pdf")
+        raise HTTPException(400, "bad_pdf")
+    text = (dest / text_name).read_text("utf-8", "replace").replace("\f", "\n\n")
+    (dest / text_name).write_text(text)
+    chars = len("".join(text.split()))
+    image_pages = min(pages, PDF_PAGE_IMAGES)
+    (dest / "sider").mkdir()
+    img = _poppler(["pdftoppm", "-jpeg", "-jpegopt", "quality=80", "-scale-to", str(PDF_IMAGE_PX),
+                    "-f", "1", "-l", str(image_pages), str(src), str(dest / "sider" / "side")])
+    if img.returncode != 0:
+        raise HTTPException(400, "bad_pdf")
+    # pdftoppm pads the page number to the width of the last page's: side-01.jpg, side-001.jpg ...
+    images = sorted(p.name for p in (dest / "sider").glob("side-*.jpg"))
+    renamed = []
+    for f in images:
+        n = int(f.removeprefix("side-").removesuffix(".jpg"))
+        new = f"side-{n:02d}.jpg"
+        (dest / "sider" / f).rename(dest / "sider" / new)
+        renamed.append(f"sider/{new}")
+    renamed.sort()
+    return {"pages": pages, "imagePages": len(renamed), "text": text_name, "textChars": chars,
+            "images": renamed, "scanned": chars < 3 * pages}
+
+
 @app.post("/uploads", dependencies=[Depends(auth)])
 async def upload(request: Request, name: str = Query(min_length=1, max_length=255)) -> dict:
-    """Store one attached file under .uploads/<id>/, unpacking a .zip. → manifest."""
+    """Store one attached file under .uploads/<id>/, unpacking a .zip and reading a PDF. → manifest."""
+    is_pdf = name.lower().rstrip(". ").endswith(".pdf")
+    limit = PDF_MAX if is_pdf else UPLOAD_MAX
     data = bytearray()
     async for chunk in request.stream():
         data += chunk
-        if len(data) > UPLOAD_MAX:
-            raise HTTPException(413, "too_large")
+        if len(data) > limit:
+            raise HTTPException(413, "pdf_too_large" if is_pdf else "too_large")
     if not data:
         raise HTTPException(400, "empty")
+    if is_pdf and not bytes(data[:1024]).lstrip().startswith(b"%PDF-"):
+        raise HTTPException(400, "bad_pdf")
     name = _upload_name(name)
     uid = secrets.token_hex(6)
     dest = WORKSPACE / UPLOADS / uid
@@ -927,11 +1001,14 @@ async def upload(request: Request, name: str = Query(min_length=1, max_length=25
         else:
             (dest / name).write_bytes(data)
             files = [name]
+        pdf = await asyncio.to_thread(_pdf, dest, name) if is_pdf and not is_zip else None
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
     manifest = {"id": uid, "name": name, "kind": "zip" if is_zip else "file", "dir": f"{UPLOADS}/{uid}",
                 "bytes": len(data), "fileCount": len(files), "files": files}
+    if pdf is not None:
+        manifest["pdf"] = pdf
     (WORKSPACE / UPLOADS / f"{uid}.json").write_text(json.dumps(manifest))
     return manifest
 
@@ -939,6 +1016,22 @@ async def upload(request: Request, name: str = Query(min_length=1, max_length=25
 @app.get("/uploads/{uid}", dependencies=[Depends(auth)])
 def get_upload(uid: str = FastAPIPath(pattern=UPLOAD_ID)) -> dict:
     return _manifest(uid)
+
+
+@app.get("/uploads/{uid}/pdf/text", dependencies=[Depends(auth)])
+def pdf_text(uid: str = FastAPIPath(pattern=UPLOAD_ID)) -> Response:
+    m = _manifest(uid)
+    if "pdf" not in m:
+        raise HTTPException(404, "not a pdf")
+    return Response((WORKSPACE / UPLOADS / uid / m["pdf"]["text"]).read_bytes(), media_type="text/plain; charset=utf-8")
+
+
+@app.get("/uploads/{uid}/pdf/pages/{n}", dependencies=[Depends(auth)])
+def pdf_page(uid: str = FastAPIPath(pattern=UPLOAD_ID), n: int = FastAPIPath(ge=1, le=PDF_PAGE_IMAGES)) -> Response:
+    m = _manifest(uid)
+    if "pdf" not in m or n > m["pdf"]["imagePages"]:
+        raise HTTPException(404, "no such page")
+    return Response((WORKSPACE / UPLOADS / uid / m["pdf"]["images"][n - 1]).read_bytes(), media_type="image/jpeg")
 
 
 # The public library: a sent attachment the app can show as it is (image, sound,

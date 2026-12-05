@@ -44,6 +44,27 @@ async def test_only_the_edge_names_the_visitor(env):
         peers.reset()
 
 
+async def test_dev_peer_containers_are_let_in_but_not_believed(env, monkeypatch):
+    """The dev stack's fake Miira calls the admin and clone routes directly."""
+    from sloptown import peers
+    from sloptown.audit import client_ip
+    from sloptown.config import get_settings
+
+    fake_miira = "10.89.0.17"
+    peers.reset()
+    env.orch.platform_ips = {"sloptown-edge": EDGE, "sloptown-fake-miira": fake_miira}
+    try:
+        assert not await peers.allowed(fake_miira)
+        monkeypatch.setattr(get_settings(), "peer_containers", ["sloptown-fake-miira"])
+        peers.invalidate()
+        assert await peers.allowed(fake_miira)
+        assert not peers.trusted(fake_miira)
+        forged = {"x-forwarded-for": "204.168.206.145"}
+        assert client_ip(SimpleNamespace(headers=forged, client=SimpleNamespace(host=fake_miira))) == fake_miira
+    finally:
+        peers.reset()
+
+
 async def test_a_new_network_address_is_looked_up_at_once(env):
     """The edge joins a Vibe's network and asks for its certificate from the new address
     straight away; that first request must not wait out the refresh window."""

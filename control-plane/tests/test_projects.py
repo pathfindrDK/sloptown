@@ -328,7 +328,7 @@ async def test_design_catalog_matches_template_design(env):
     r = await env.client.get("/api/design", headers=h)
     repo = json.loads((Path(__file__).resolve().parents[2] / "template-design" / "catalog.json").read_text())
     assert r.status_code == 200 and r.json() == repo
-    assert {s["id"] for s in r.json()["styles"]} >= {"miira", "bootstrap", "tailwind", "bulma", "materialize"}
+    assert {s["id"] for s in r.json()["styles"]} >= {"miira", "bootstrap", "tailwind", "bulma", "materialize", "none"}
 
 
 async def test_new_webapp_gets_its_design_from_agentd(env):
@@ -352,6 +352,13 @@ async def test_new_webapp_gets_its_design_from_agentd(env):
     assert json.loads(route.calls.last.request.content)["palette"] == p["palette"]
     details = (await env.db.execute(select(AuditLog.details).where(AuditLog.project_id == "fr"))).scalars().all()
     assert {"style": "miira", "palette": p["palette"]}.items() <= details[0].items()
+
+    # "Intet tema": the teacher describes the look; a palette is still kept for a later switch.
+    h4 = await env.user("s-t", file_id="fn", file_role="owner")
+    p = (await env.client.post("/api/projects", json={"fileId": "fn", "style": "none"}, headers=h4)).json()
+    assert p["style"] == "none" and p["palette"] in design.palette_ids()
+    assert json.loads(route.calls.last.request.content)["style"] == "none"
+    assert next(s for s in design.catalog()["styles"] if s["id"] == "none")["palette"] is False
 
     # A scratch project has no design, and agentd is not asked for one.
     calls = route.call_count

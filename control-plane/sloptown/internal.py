@@ -23,6 +23,7 @@ from .db import sessionmaker
 from .errors import ApiError
 from .models import Project
 from .orchestrator import OrchestratorError, get_orchestrator, slot_tag
+from .ops import record_runtime
 from .pool import discard_stale
 from .tokens import consteq
 
@@ -62,11 +63,15 @@ async def images_rolled(body: Rolled, request: Request, db: Db) -> dict[str, Any
     orch = get_orchestrator()
     recycled = await discard_stale()
     rolled, failed = 0, []
-    published = (await db.execute(select(Project).where(Project.published_sha.is_not(None)))).scalars().all()
+    # An app an administrator stopped stays stopped (rolling starts a new container);
+    # it moves to the new image with the next roll after it is started again.
+    q = select(Project).where(Project.published_sha.is_not(None), Project.app_stopped_at.is_(None))
+    published = (await db.execute(q)).scalars().all()
     for p in published:  # one at a time on purpose
         try:
             if await orch.roll_runtime(p.id, p.network_name or "", p.volume_name or "", p.token_seed or ""):
                 rolled += 1
+                await record_runtime(p)  # patched_at / patch_level for Miira's overview
         except OrchestratorError as e:
             log.warning("runtime roll failed for %s: %s", p.id, e)
             failed.append(p.id)

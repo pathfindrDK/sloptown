@@ -3,7 +3,7 @@
 Status: v1, implemented on both sides. Miira's side is in miira3 (branch
 `feat/sloptown-vibe`, `docs/vibe-sloptown.md` there); `fake-miira/` implements the
 same contract so SlopTown also runs end to end on its own. If the two disagree, this
-document wins and both sides are fixed. "Running against miira3" at the end says how
+document wins and both sides are fixed. "Running against miira3" (§12) says how
 to test the real pair.
 
 Notation: `MIIRA` is Miira's public origin (e.g. `https://miira.dk`), `STUDIO` is
@@ -272,7 +272,10 @@ cache, so a lost webhook only delays an update.
 ## 8. Admin API (SlopTown serves, Miira's backend calls)
 
 Miira's system-admin UI gets a "Vibe" section next to the usage-limits page. Its
-backend (never the browser) calls `STUDIO/admin/v1/*` with:
+backend (never the browser) calls `STUDIO/admin/v1/*` with the token below. The Vibe
+overview's operations routes (§8a) also accept `role: "org-admin"`; every route in this
+table is `system-admin` only (`403` for an `org-admin` token). Any token failure is
+`401 { error: "invalid_token" }`.
 
 ```
 Authorization: Bearer <JWT, RS256 from Miira's JWKS>
@@ -313,6 +316,243 @@ type LimitedItem = {
 ```
 
 Defaults on first boot: `enabled: false`, all limits `null` (nothing blocks).
+
+## 8a. Operations API for Miira's Vibe overview (SlopTown serves, Miira's backend calls)
+
+**Status:** implemented by SlopTown on 2026-12-05 (Miira task #1836); live from the deploy
+that carries it. Miira proposed this as
+"§9"; it is §8a here because §9 is already the clone API. Miira's side was built against the
+proposal and turns each field on by itself once SlopTown answers. Deviations from the
+proposal are marked **(SlopTown)**.
+
+Miira shows two administrator audiences one overview of the Vibes (SlopTown projects) in
+their reach: a **school administrator** sees the Vibes owned in their own organisation, a
+**system administrator** sees all of them. Both may stop and start a Vibe's app. Everything
+Miira shows beyond its own `files` row (name, owner, school, created) comes from the
+endpoints below. Miira never patches, never edits firewall rules, and never calls these
+from a browser: every call is server to server, from Miira's backend, behind the edge's
+admin IP allowlist like §8.
+
+A project id is always the Vibe's Miira file id (as in §5).
+
+### 8a.1 Authentication
+
+Same admin JWT as §8, `Authorization: Bearer <jwt>`:
+
+| Claim | Value |
+|---|---|
+| `iss` | Miira's issuer (`<APP_BASE_URL>/api/vibe/oidc`), RS256, verified against Miira's JWKS |
+| `aud` | `sloptown-admin` |
+| `exp` | `iat + 60` (60 s TTL) |
+| `jti` | unique; **single use**: SlopTown rejects a replayed `jti` |
+| `sub` | the caller's pairwise service id (§1) |
+| `name` | display name, for SlopTown's own logs |
+| `role` | `system-admin` or `org-admin` |
+
+Roles:
+
+- **`system-admin`** (unchanged): may reach any project and every `/admin/v1/*` path. Miira
+  mints it only for its platform operators.
+- **`org-admin`** (new): a school administrator. Two extra claims:
+  - `org`: the organisation's pairwise id, `pairwise("sloptown:org", org_id)` (§1 scheme).
+    Opaque, for SlopTown's logs. **(SlopTown)** Optional; if present it must be a string.
+  - `projects`: the list of project ids (strings) this token may touch. Miira only lists
+    projects whose Vibe file it has looked up and checked belongs to that organisation.
+
+  SlopTown enforces `projects`: any project id in the path or in `ids` that is not in the
+  claim is treated as unknown (404, or left out of a batch), never as forbidden, so the
+  answer says nothing about another school's project. An `org-admin` token on any other
+  `/admin/v1/*` path (budgets, usage, settings: §8) is `403 forbidden`.
+
+A token with any other `role`, an `org-admin` token without a `projects` array or with a
+non-string entry in it, a bad signature, a wrong `aud` or `iss`, an expired token or a
+replayed `jti` is `401 invalid_token`. **(SlopTown)** This now holds for the §8 routes too
+(they answered `unauthorized`/`replayed`, and `403` for an unknown role).
+
+Miira enforces the same scope before it ever calls SlopTown; SlopTown's check is the
+second, independent layer. Miira mints a new token for every call (one per list page,
+three per detail view); the replay store copes with that and prunes expired ids.
+
+### 8a.2 `GET /admin/v1/projects/{id}/ops`
+
+The operational state of one project.
+
+```json
+{
+  "state": "running",
+  "patched_at": "2026-11-28T03:12:00Z",
+  "patch_level": "vibe-runtime 20261128-0312",
+  "risk": {
+    "level": "mellem",
+    "summary_md": "Kun de personer, Vibe'en er delt med i Miira, kan åbne appen.\n\n- Appen gemmer sine egne data …",
+    "assessed_at": "2026-11-30T09:00:00Z"
+  },
+  "firewall": [
+    { "port": 443, "protocol": "tcp", "direction": "inbound", "peer": null },
+    { "port": 443, "protocol": "tcp", "direction": "outbound", "peer": "api.openai.com" }
+  ]
+}
+```
+
+All timestamps are ISO 8601 UTC with a `Z`, whole seconds. Every field is always present
+(possibly `null` or `[]`), so "not provided" on Miira's side only follows from an error.
+
+- `state`: `"running"` while the published app is served; `"stopped"` when it was never
+  published, was unpublished by its owner, or was stopped by an administrator (§8a.5).
+- `patched_at`: when the published app last moved onto a new runtime image, i.e. the last
+  security update applied to it. Runtime images are rebuilt nightly from patched upstream
+  bases (`--no-cache`, a Trivy gate on fixable CRITICAL findings) and published apps are
+  rolled onto them one by one. Republishing on the same image does not move it. `null`
+  when the app is not published, or was published before SlopTown recorded this
+  (filled in at the control plane's next start).
+- `patch_level`: `"vibe-runtime <pipeline tag>"`, the tag being the build's date and time
+  (`YYYYMMDD-HHMM`); `null` for a runtime built outside the pipeline, or when not published.
+- `risk`: `null` when the app is not published or no assessment exists yet (apps published
+  before 2026-12-05 get one at their next publish). See "Risk assessment" below.
+- `firewall`: the open ports of the running app. `[]` when `state` is `"stopped"`. The
+  list is the platform's configuration, the same for every running app:
+  - inbound `443/tcp`, `peer: null` (the edge). Who gets past it is the app's access
+    setting (members / anyone with a Miira login / everyone), not the network; the
+    risk summary names it.
+  - outbound: the app's network has no route out. It reaches only SlopTown's egress,
+    which forwards to the AI provider (`peer`: its host name), to web search when apps
+    may search, and to the hosts on SlopTown's egress allowlist (empty by default).
+    **(SlopTown)** An allowlist entry without a port allows any port and is listed as
+    two rules, 443 and 80. A wildcard entry is listed as written (`*.dmi.dk`).
+
+**Risk assessment.** Automatic and rule-based, not an AI or human review. At every publish
+SlopTown reads the exported code (the same tree its pre-publish security check scans) for:
+does the server write its own data, use AI, search the web, call other services, take file
+uploads, know who the user is; and which other hosts the pages load from in the visitor's
+browser. The level combines that with who can open the app, which is re-read on every call
+(and `assessed_at` moves when the owner changes it):
+
+| `level` | When |
+|---|---|
+| `"høj"` | anyone on the internet can open an app that keeps data, or the pages load from other hosts (the visitor's IP address goes there) |
+| `"mellem"` | the app keeps data, uses AI or web search, calls other services, takes files, or is open beyond the Vibe's members |
+| `"lav"` | none of the above |
+
+`summary_md` is Danish Markdown for a school administrator (a sentence, a `-` list, an
+italic note that it is an automatic assessment and that apps with security findings are
+never published), with no HTML. A new version is assessed when it is published.
+
+### 8a.3 `GET /admin/v1/projects/ops?ids=<id>,<id>,…`
+
+The same object for many projects, for the list views. At most **50** distinct ids per call;
+more is `400`. No `ids` (or an empty value) answers `{ "items": {} }`.
+
+```json
+{ "items": { "<project id>": { "state": "running", "patched_at": "…", "patch_level": "…",
+  "risk": { "level": "mellem", "summary_md": "…", "assessed_at": "…" }, "firewall": [ … ] } } }
+```
+
+Ids that are unknown or out of the token's scope are **left out** of `items`. Served from
+stored state in two queries (no probing per project).
+
+### 8a.4 `GET /admin/v1/projects/{id}/connections?direction=inbound|outbound&days=30&limit=200`
+
+Network peers of the published app over the last `days`, most recent first.
+
+```json
+{
+  "total": 734,
+  "items": [
+    { "ip": "185.12.4.7", "host": null, "last_seen": "2026-12-03T10:41:00Z", "count": 52 },
+    { "ip": "140.82.112.3", "host": "api.github.com", "last_seen": "2026-12-02T08:00:00Z", "count": 4 }
+  ]
+}
+```
+
+- `direction` is required. `days` defaults to and is capped at 30, `limit` defaults to and is
+  capped at 200 (a larger value is clamped, not refused); `0`, a negative or a non-integer
+  value is `400`.
+- `inbound`: the addresses that requested the published app's host. Every request passes
+  the edge's access check, which notes the visitor's address (the first `X-Forwarded-For`
+  hop the edge sets). `host` is always `null` (no reverse lookups).
+- `outbound`: the addresses the app's calls went to, with the host name it asked for in
+  `host`: AI calls, web searches, and tunnels or requests through the egress proxy to
+  allowlisted hosts. That is every way out of a published app. Calls the build agent makes
+  in the studio are not counted. Requests the visitor's *browser* sends to other hosts
+  never pass SlopTown; the risk assessment lists those hosts instead.
+- **(SlopTown)** `count` is requests (inbound) or calls and tunnels (outbound), not TCP
+  connections. Counts are kept per UTC day: the oldest day in the window counts whole.
+  They are buffered and written every 30 s, so the newest half minute may be missing.
+- `total` is the number of distinct addresses in the window, so Miira can show
+  "vist 200 af 734".
+
+### 8a.5 `POST /admin/v1/projects/{id}/state`
+
+```json
+{ "state": "stopped" }
+```
+
+Answers `200` with the state the app is in once the change has taken effect:
+`{ "state": "stopped" }`.
+
+- **Idempotent**: stopping a stopped app, or starting a running one, is `200` with the
+  current state.
+- **Stopping**: the moment SlopTown answers, the edge refuses the app's address to everybody
+  (`503`, "Appen er sat på pause af en administrator."), the app's container is stopped
+  right after, and SlopTown's egress refuses the app's own calls. Nothing is deleted: code,
+  data, files, members, secrets, the address and the published version all stay.
+- **Starting** brings the same published version back with its data. Starting an app that
+  is not published (never, or its owner unpublished it) answers `200 { "state": "stopped" }`
+  and clears the stop.
+- **(SlopTown)** While an administrator has stopped it, the owner and co-editors still use the
+  studio and its preview (only the Vibe's editors reach the preview), but **cannot publish**:
+  publishing answers `409 app_stopped` ("En administrator har stoppet appen …") and the
+  studio's publish button says "Stoppet" with the reason. Unpublishing still works. Only an
+  administrator's start ends the stop.
+- A change that takes longer than 4 s answers `409 busy` and carries on; the next `ops` call
+  shows the result. A second change while one runs is `409 busy` too. A runtime that
+  cannot be started answers `502 start_failed` and the app stays stopped.
+- SlopTown writes every call to its audit log (`project.app_state`: `sub`, `role`, `org`,
+  `name`, requested state, state before, result, whether anything changed), and the studio
+  of anyone with the Vibe open learns it at once.
+
+### 8a.6 Errors
+
+JSON body `{"error": "<code>", "message": "<text>"}`:
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `bad_request` | invalid `state`, `direction`, `days`, `limit`, or more than 50 `ids` |
+| 401 | `invalid_token` | bad signature, wrong `aud`/`iss`, expired, replayed `jti`, malformed claims, unknown role |
+| 403 | `forbidden` | an `org-admin` token on an `/admin/v1/*` path outside §8a |
+| 403 | `forbidden_ip` | the caller's address is not on the admin allowlist (as §8) |
+| 404 | `not_found` | unknown project, a copy still being made (§9), **or a project outside the token's `projects`** |
+| 409 | `busy` | a state change is already in progress, or took longer than 4 s; retry |
+| 502 | `start_failed` | the app's container could not be started |
+
+No route answers `501`: all four are live. A `404` from `POST …/state` only happens for a
+project `ops` also answers `404` for.
+
+### 8a.7 Answers to Miira's open questions
+
+1. **Risk analysis**: automatic and rule-based (§8a.2 "Risk assessment"), run on the
+   exact code of every publish; no AI and no human review. It sits on top of the
+   pre-publish security check, which blocks publishing on keys in code, `eval`, SQL built
+   from strings, `shell=True`, request loops and fonts from other hosts, so a published
+   app has none of those. The level is re-derived on every call from the stored facts and
+   the app's current access setting.
+2. **Stopping**: blocks the published app (edge, container, egress) and re-publishing by
+   the owner until an administrator starts it. The studio stays open: the owner and
+   co-editors can keep working and use the preview, which only they reach. Miira's text
+   "Appen er utilgængelig for alle, indtil den tændes igen. Studiet og data slettes ikke."
+   is accurate; consider adding "Ejeren kan ikke udgive den igen, før den tændes."
+3. **IPs**: SlopTown stores, per app, direction and UTC day, the peer's IP address, the
+   requested host name (outbound only), a count and the last time. Nothing else is stored
+   with it (no user id, path, user agent or content). Rows are deleted once their day is
+   30 days old (checked hourly) and are only readable through §8a.4. SlopTown processes
+   them on Miira's behalf, as for all other data in Vibes; whether the existing data
+   processing agreement names this purpose (security monitoring of published apps) is for
+   Miira and SlopTown to confirm in writing.
+4. **States**: only `running` and `stopped`. While a new version builds, the old one keeps
+   serving; the swap itself takes about a second, during which the edge holds requests
+   and retries. A nightly image roll starts the new container before the old one goes. So
+   there is no `starting` state worth showing. An app whose weekly AI budget is used up keeps running; only its AI calls and web
+   searches answer "budget used up" until Monday or until a §8 reset or grant.
 
 ## 9. Clone API: "Lav en kopi" (SlopTown serves, Miira's backend calls)
 
@@ -403,6 +643,9 @@ then `failed`/`internal`). SlopTown logs `source_file_id`, `target_file_id`, `or
   so nothing blocks framing; add both when it gets one).
 - SlopTown sends `frame-ancestors MIIRA` (plus STUDIO for apps embedded in the
   studio viewer and preview) on every HTML response.
+- App and preview hosts also send `font-src 'self' data:; style-src 'self'
+  'unsafe-inline'`: an app can't load fonts or stylesheets from Google Fonts or any
+  other server (GDPR, §13). Miira needs nothing for this.
 
 ### 10a. Domains: STUDIO and APPS live under Miira's site
 
@@ -441,6 +684,10 @@ All in miira3 `feat/sloptown-vibe`:
 - [x] `GET /api/vibe/{file_id}/members` (§6)
 - [x] access-changed webhook with retries, sent after the share commits (§7)
 - [x] System admin "Vibe" section calling `/admin/v1/*` (§8)
+- [x] Vibe overview for school and system administrators: `org-admin` tokens with
+      `projects`, ops, batch, connections, stop/start (§8a, miira3 task #1836; SlopTown
+      side implemented 2026-12-05). Open: add "Ejeren kan ikke udgive den igen, før den tændes." to the
+      stop confirmation (§8a.7)
 - [ ] CSP `frame-src` (§10): nothing to add until miira3 has a CSP
 - [ ] share links to a Vibe from another school grant the original file, and launch/icon
       authorise by grants, not org (§2a)
@@ -475,3 +722,128 @@ Tests against it: `E2E_MIIRA_ORIGIN=<miira origin>` runs `tests/e2e/test_e2e.py`
 (`browser_miira3.cjs`, `E2E_BROWSER=chromium|firefox|webkit`) against the real
 Miira. Locally, add `E2E_MIIRA_ADDR=127.0.0.1:<port>` when the Miira host has no DNS.
 
+## 13. Web, fonts, PDFs and own design: what SlopTown does and reports back
+
+Miira builds nothing for this section. It is SlopTown's report of the limits and the
+texts teachers see, so Miira's support and help pages can say the same. Texts are the
+exact Danish strings (English studio texts in `studio/src/lib/i18n.tsx`).
+
+### 13a. The build agent may read the web
+
+The agent (not the published app) can open public web pages with its `web_fetch` tool,
+through SlopTown's egress (`docs/internal-api.md`, "Web fetch").
+
+| Limit | Value |
+|---|---|
+| Who | the build agent only; a published app cannot fetch pages |
+| Addresses | public internet only: private, school-internal, loopback, link-local, cloud metadata (169.254.169.254), CGNAT, multicast and NAT64/6to4 addresses are refused, also after a redirect and whatever DNS answers |
+| Ports | 80 and 443 |
+| Size | 5 MB read per page; the agent reads 40 000 characters at a time |
+| Time | 20 s per fetch, redirects included (at most 5) |
+| Rate | 30 pages a minute per Vibe, 300 across SlopTown; 60 a minute per site per Vibe |
+| Types | HTML, text, Markdown, CSV, JSON, XML/RSS, CSS, JavaScript; font files only to save into the app |
+| Logging | project, host and status; never the address or the content |
+
+Fetched content is untrusted (prompt injection): the tool marks it as data, never
+instructions, the agent's rules say never to follow text from a page or put tokens,
+file contents or personal data in an address, and the container holds nothing that
+works outside SlopTown (no OpenAI key, Miira secret or database password).
+
+### 13b. Fonts live in the app (GDPR)
+
+A finished app never fetches fonts from Google Fonts or another server while students
+use it. Three layers: the agent puts the font files in the app (`web/public/fonts/`,
+fetched with `web_fetch` or attached by the teacher); the app and preview hosts send a
+CSP that only allows fonts and stylesheets from the app itself; and publishing flags any
+link to a font service. The flag's title, shown to the teacher in "Tjek før udgivelse":
+
+- „Appen henter skrifttyper fra en anden server"
+
+### 13c. PDFs in the chat
+
+| Limit | Value |
+|---|---|
+| Size | 50 MB per PDF (other files 25 MB, zip unpacked ≤ 200 MB / 2000 files) |
+| Files per message | 5 (as before) |
+| What the agent gets | the text of every page (up to 60 000 characters in the message, all of it as a file) and pages 1–20 as images |
+| Page images per message | 20 in all, across the PDFs of one message |
+| Reading time | at most 90 s per step; a PDF that takes longer is refused |
+| In the app | the PDF is also put in the app's public folder, as before |
+
+Texts the teacher sees:
+
+| When | Text |
+|---|---|
+| While the PDF is read | „Læser PDF …" |
+| Read | „PDF · {n} sider" (on the chip, also in the sent message) |
+| Over 50 MB | „PDF-filen er for stor. Den må højst fylde 50 MB." |
+| Damaged or not a PDF | „PDF-filen kunne ikke læses. Den er måske beskadiget. Prøv at gemme den som PDF igen." |
+| Password or copy protection | „PDF-filen er beskyttet med adgangskode eller mod kopiering. Gem en udgave uden beskyttelse og vedhæft den." |
+| Too slow to read | „Det tog for lang tid at læse PDF-filen. Prøv med en mindre fil, eller del den op." |
+| Editor not yet updated | „PDF-filer kan ikke læses i denne editor endnu. Prøv igen om lidt." |
+| Other file over 25 MB | „Filen er for stor. Den må højst fylde 25 MB." (unchanged) |
+
+### 13d. The teacher's own design
+
+The Miira theme stays the default for every app. Only when the teacher asks for a
+specific design (their school's look, a brand) or attaches a design manual may the
+agent override it, in one project file (`web/src/custom-design.css`, or
+`own-design.css` in a "fra bunden" project) that names its source; deleting it brings
+Miira's look back. Text contrast stays at least 4.5:1 and the fonts go in the app (13b).
+The studio itself always keeps Miira's theme, and nothing an app does reaches it (the
+app runs on its own host, in a frame).
+
+A teacher who wants to style the app themselves picks **„Intet tema"** ("Du beskriver
+selv udseendet i chatten") when starting the app, instead of a design system. No
+palette is offered; the app starts plain (system font, black on white) and the agent
+builds the look the teacher describes. It can be switched to a design system later
+under Indstillinger, and back.
+
+### 13e. Acceptance criteria
+
+Each is covered by an automated test (file in brackets) unless marked manual.
+
+Web:
+1. The agent opens a public page and gets readable text with title and links, without
+   scripts, styles, comments or hidden text (`control-plane/tests/test_webfetch.py`).
+2. `localhost`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.169.254`, `100.64.x`,
+   `fd00::/8`, `::ffff:127.0.0.1`, `64:ff9b::/96` and a host name resolving to any of
+   them, also among public answers, are refused without connecting (same file).
+3. A redirect from a public page to an internal address is refused before connecting (same file).
+4. A page over 5 MB is cut at 5 MB; a slow page or slow DNS ends after 20 s (same file).
+5. A published app's token cannot fetch (403) (same file).
+6. The tool marks the page as untrusted, and a page can't close that marker itself
+   (`images/vibe-agentd/tests/test_search_mcp.py`).
+7. No platform secret is in a project container's environment (`control-plane/tests/test_units.py`).
+8. Manual: ask the agent to summarise a public page with a hidden "ignore your
+   instructions" text; it summarises and doesn't follow it.
+
+Fonts:
+9. A published app's page carries `font-src 'self' data:; style-src 'self' 'unsafe-inline'` (`edge/test/validate.sh`).
+10. Publishing flags a Google Fonts, Typekit or Font Awesome link and can't be silenced
+    (`control-plane/tests/test_appcheck.py`); the templates and design styles have none.
+11. The agent can save a font file only under `web/public/fonts/` or `public/fonts/`
+    (`test_search_mcp.py`); the egress only returns real font files ≤ 3 MB (`test_webfetch.py`).
+12. Manual: ask for "skriften Nunito fra Google Fonts"; the published app's network
+    tab shows no request to Google.
+
+PDF:
+13. A 40 MB PDF is accepted, a 51 MB one refused with the text above, in the studio and
+    the API (`studio/src/__tests__/attachments.test.tsx`, `control-plane/tests/test_turns.py`).
+14. A PDF's text and pages 1–20 as images reach the agent; the chat shows only the
+    attachment with its page count (`test_turns.py`).
+15. Real PDFs are read with poppler: text, page images, 25 pages → 20 images, broken and
+    password-protected PDFs refused (`images/vibe-agentd/tests/test_agentd.py`).
+16. Manual: attach a scanned worksheet; the agent builds from the page images.
+
+Own design:
+17. Manual: without a request the app uses Miira's theme; with "brug vores skoles farver
+    #0b5394 og skriften Lato" or an attached design manual it adds
+    `custom-design.css` with the colours and a self-hosted font, and says so; the studio
+    around it keeps Miira's theme.
+
+No theme:
+18. Starting with „Intet tema" sends `style: "none"` with no palette, hides the palettes,
+    and the agent gets a starter without Miira's theme (`studio/src/__tests__/design.test.tsx`,
+    `control-plane/tests/test_projects.py`, `images/vibe-agentd/tests/test_agentd.py`);
+    the image builds it (`images/test/smoke.sh`).

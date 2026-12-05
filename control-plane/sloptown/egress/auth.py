@@ -3,7 +3,8 @@
 Tokens are stored as sha256 hex digests in projects.dev_token_hash and
 projects.runtime_token_hash. Which column matched decides the token kind and
 therefore the budget bucket (dev -> build, runtime -> app). Only hits are
-cached (30 s); unknown tokens are looked up every time.
+cached (30 s); unknown tokens are looked up every time. The runtime token of an app
+an administrator stopped is refused (so a stop reaches the egress within 30 s).
 """
 
 import time
@@ -46,6 +47,10 @@ async def resolve_token(token: str) -> Caller | None:
         # slot is claimed, and its first agent call follows within seconds.
         return None
     caller = Caller(project.id, "dev" if project.dev_token_hash == digest else "runtime")
+    if caller.kind == "runtime" and project.app_stopped_at is not None:
+        # An administrator stopped the published app (ops.py): its container is stopped,
+        # and a container that came back anyway (a reboot) gets nothing out. Not cached.
+        return None
     _cache[digest] = (time.monotonic() + _CACHE_TTL, caller)
     return caller
 

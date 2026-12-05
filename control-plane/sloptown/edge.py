@@ -23,9 +23,10 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import delete, select
 
+from . import peerlog
 from .access import ROLE_RANK, role_for, role_for_sub
 from .activity import touch
-from .audit import audit
+from .audit import audit, client_ip
 from .auth import Db, cookie_name, optional_principal, set_cookie
 from .config import get_settings
 from .containers import RUNTIME_PORT, VITE_PORT
@@ -133,6 +134,13 @@ async def _forward_auth(request: Request, db: Db, kind: str) -> Response:
     project = await _project_for_host(db, request, kind)
     if kind == "app" and not project.published_sha:
         raise ApiError(404, "not_published", "Vibe er ikke udgivet")
+    if kind == "app":
+        # Every request to the app's host comes through here: its visitors' addresses
+        # for the administrators' overview (peerlog.py, kept 30 days).
+        peerlog.note(project.id, "inbound", client_ip(request))
+    if kind == "app" and project.app_stopped_at is not None:
+        # An administrator stopped the app (ops.py). The preview (the studio) still works.
+        raise ApiError(503, "app_stopped", "Appen er sat på pause af en administrator. / The app has been paused by an administrator.")
     sub = await _host_session_sub(db, request, project, kind)
     role = await role_for_sub(db, project, sub) if sub else None
     # "Alle med et Miira-login": anyone signed in with Miira, from any school, uses the app

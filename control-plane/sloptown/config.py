@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     oci_runtime: str = ""
     edge_container: str = "sloptown-edge"
     egress_container: str = "sloptown-egress"
+    # Other containers that may call the control plane directly (peers.py), without being
+    # believed about X-Forwarded-For. Dev stack only: fake Miira calls the admin, clone and
+    # hook routes at http://sloptown-cp:8000. Never set in production: Miira comes through the edge.
+    peer_containers: list[str] = []
     cp_container: str = "sloptown-cp"  # joins project networks to reach OpenCode/agentd
     background_tasks: bool = True  # pool refill loop and friends; off in tests
     members_ttl_seconds: int = 60

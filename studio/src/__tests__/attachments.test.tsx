@@ -73,6 +73,29 @@ describe("attaching files in the chat", () => {
     expect(screen.queryByText("ødelagt.zip")).toBeNull();
   });
 
+  it("takes a PDF up to 50 MB, shows that it is read and its page count", async () => {
+    let finish!: (u: Upload) => void;
+    const up = vi.spyOn(api, "upload").mockReturnValue(new Promise((r) => (finish = r)));
+    const picker = renderChat();
+    expect(picker.accept).toContain(".pdf");
+    const tooBig = new File(["x"], "bog.pdf", { type: "application/pdf" });
+    Object.defineProperty(tooBig, "size", { value: 51 * 1024 * 1024 });
+    fireEvent.change(picker, { target: { files: [tooBig] } });
+    expect(await screen.findByText("PDF-filen er for stor. Den må højst fylde 50 MB.")).toBeTruthy();
+    expect(up).not.toHaveBeenCalled();
+    const pdf = new File(["%PDF-"], "Grammatik.pdf", { type: "application/pdf" });
+    Object.defineProperty(pdf, "size", { value: 40 * 1024 * 1024 });
+    fireEvent.change(picker, { target: { files: [pdf] } });
+    expect(up).toHaveBeenCalledWith("p1", pdf);
+    expect(await screen.findByText("Læser PDF …")).toBeTruthy();
+    finish({
+      id: "abcabcabcabc", name: "Grammatik.pdf", kind: "file", dir: ".uploads/abcabcabcabc", bytes: 1, fileCount: 1,
+      files: ["Grammatik.pdf"],
+      pdf: { pages: 12, imagePages: 12, text: "Grammatik.txt", textChars: 900, images: [], scanned: false },
+    });
+    expect(await screen.findByText("PDF · 12 sider")).toBeTruthy();
+  });
+
   it("uploads an image too, so sending it puts it in the app's library", async () => {
     let finish!: (u: Upload) => void;
     const up = vi.spyOn(api, "upload").mockReturnValue(new Promise((r) => (finish = r)));

@@ -14,6 +14,7 @@ Run (needs the socket mounted and the dev image built by deploy/dev-up.sh):
 
 import os
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -136,6 +137,15 @@ async def test_editor_and_published_app_share_data(podman, monkeypatch):
         assert await ids(run) == await ids(dev)
         assert await sh(run, "touch /data/from-run") == 0
         assert await sh(dev, "touch /data/from-dev-after-publish") == 0, "publish took .data from the editor"
+        # What Miira's overview reads (ops.record_runtime) and its stop/start (ops._change).
+        info = await orch.runtime_info(pid)
+        assert info is not None and info.running and info.image and info.created is not None
+        assert abs((datetime.now(UTC) - info.created).total_seconds()) < 600
+        await orch.stop(run)
+        assert (await orch.runtime_info(pid)).running is False
+        await orch.ensure_running(run)
+        assert (await orch.runtime_info(pid)).running is True
+        assert await sh(run, "test -f /data/from-run") == 0, "stop/start kept the app's data"
         await orch.replace_dev(pid, dev, spec.network_name, spec.volume_name, spec.token_seed)
         await raw.post(f"{API}/containers/{dev}/start")
         assert await ids(dev) == await ids(run)

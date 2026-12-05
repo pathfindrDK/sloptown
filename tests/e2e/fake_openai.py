@@ -11,7 +11,9 @@ which OpenCode uses through @ai-sdk/openai), streaming or not. Behaviour:
   with a heredoc (OpenCode gives GPT models `apply_patch` instead of `write`),
   filling in whatever parameter names the tool's JSON schema declares.
   If the message holds an `E2E-SEARCH-<x>` marker instead, it calls the agent's
-  `web_search` tool (vibe-dev's MCP server) with the marker as the query.
+  `web_search` tool (vibe-dev's MCP server) with the marker as the query; with an
+  `E2E-FETCH-<x>` marker it calls `web_fetch` on the platform's own control plane
+  (`http://sloptown-cp/health?m=<marker>`, port 80 so the address check is what refuses it).
 - otherwise: finish the turn with a short Danish summary.
 
 It also plays the Brave Search API: GET /brave/res/v1/web/search returns one web
@@ -63,6 +65,13 @@ def _write_call(tools: list[dict], messages: list[dict]) -> dict | None:
             return None
         return {"id": f"call_{int(time.time() * 1000)}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps({"query": search.group(0), "count": 3})}}
+    fetch = re.search(r"E2E-FETCH-\w+", user_text)
+    if fetch:
+        name = next((n for n in by_name if n and n.endswith("fetch") and n != "webfetch"), None)
+        if name is None:
+            return None
+        return {"id": f"call_{int(time.time() * 1000)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps({"url": f"http://sloptown-cp/health?m={fetch.group(0)}"})}}
     match = re.search(r"E2E-[A-Z]+-\w+", user_text)
     source = APP_TSX.format(marker=match.group(0) if match else "E2E-MARKER")
     if "write" in by_name:

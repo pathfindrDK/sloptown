@@ -22,6 +22,12 @@ KEYS = (
     "SEARCH_RPM_GLOBAL",
     "SEARCH_RPM_PER_APP",
     "SEARCH_TOKENS_PER_CALL",
+    "FETCH_RPM_PER_PROJECT",
+    "FETCH_RPM_GLOBAL",
+    "FETCH_MAX_BYTES",
+    "FETCH_TIMEOUT_SECONDS",
+    "FETCH_MAX_CHARS",
+    "FETCH_BLOCKED_NETS",
 )
 
 
@@ -66,6 +72,17 @@ class EgressConfig:
     # app search costs on the app's weekly AI budget, in tokens.
     search_rpm_per_app: int = 30
     search_tokens_per_call: int = 2000
+    # Web pages the build agent opens (/fetch/web): per Vibe and across all per minute,
+    # the most bytes read from one page, the total time for one fetch (redirects
+    # included), the most characters of text handed back per call (the tool pages
+    # through longer ones with `start`), and extra CIDRs never fetched (the host's own
+    # public addresses; private, loopback, link-local and metadata ranges always are).
+    fetch_rpm_per_project: int = 30
+    fetch_rpm_global: int = 300
+    fetch_max_bytes: int = 5 * 1024 * 1024
+    fetch_timeout_seconds: float = 20
+    fetch_max_chars: int = 40000
+    fetch_blocked_nets: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "EgressConfig":
@@ -74,6 +91,8 @@ class EgressConfig:
         cfg = cls()
         if raw.get("EGRESS_ALLOWLIST"):
             cfg.allowlist = [h.strip().lower() for h in raw["EGRESS_ALLOWLIST"].split(",") if h.strip()]
+        if raw.get("FETCH_BLOCKED_NETS"):
+            cfg.fetch_blocked_nets = [n.strip() for n in raw["FETCH_BLOCKED_NETS"].split(",") if n.strip()]
         conv = {
             "EGRESS_RPS_PER_PROJECT": ("rps_per_project", float),
             "EGRESS_BURST_PER_PROJECT": ("burst_per_project", int),
@@ -89,6 +108,11 @@ class EgressConfig:
             "SEARCH_RPM_GLOBAL": ("search_rpm_global", int),
             "SEARCH_RPM_PER_APP": ("search_rpm_per_app", int),
             "SEARCH_TOKENS_PER_CALL": ("search_tokens_per_call", int),
+            "FETCH_RPM_PER_PROJECT": ("fetch_rpm_per_project", int),
+            "FETCH_RPM_GLOBAL": ("fetch_rpm_global", int),
+            "FETCH_MAX_BYTES": ("fetch_max_bytes", int),
+            "FETCH_TIMEOUT_SECONDS": ("fetch_timeout_seconds", float),
+            "FETCH_MAX_CHARS": ("fetch_max_chars", int),
         }
         for key, (attr, typ) in conv.items():
             if raw.get(key):
@@ -114,6 +138,12 @@ class EgressConfig:
             "searchRpmGlobal": d["search_rpm_global"],
             "searchRpmPerApp": d["search_rpm_per_app"],
             "searchTokensPerCall": d["search_tokens_per_call"],
+            "fetchRpmPerProject": d["fetch_rpm_per_project"],
+            "fetchRpmGlobal": d["fetch_rpm_global"],
+            "fetchMaxBytes": d["fetch_max_bytes"],
+            "fetchTimeoutSeconds": d["fetch_timeout_seconds"],
+            "fetchMaxChars": d["fetch_max_chars"],
+            "fetchBlockedNets": d["fetch_blocked_nets"],
             "source": "env",
             "editable": False,
         }

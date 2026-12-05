@@ -8,7 +8,8 @@ and database; its notes are in the second half of this file.
 
 Contracts (change them first, then the code):
 - `../docs/internal-api.md` — every endpoint, event, header, env var and table here.
-- `../docs/miira-integration.md` — OIDC, launch token, members API, webhook, admin JWT, clone API (§9).
+- `../docs/miira-integration.md` — OIDC, launch token, members API, webhook, admin JWT (§8),
+  the Vibe overview's operations API (§8a), clone API (§9).
 
 ## Control plane
 
@@ -28,17 +29,20 @@ Contracts (change them first, then the code):
 | `design.py` | Design systems and palettes: the catalog (`template-design/catalog.json`, copied into the image at `design_catalog`; repo copy as fallback), id lists, a random palette for Vibes started without one |
 | `projects.py` | Project CRUD (a create without a title is "Ny Vibe", `title_state="default"`; any PATCH of the title is `"set"`), `POST /slug` (owner: a new slug from the current title, audit `project.slug`, SSE `project.updated`; old hosts stop answering), create = warm-pool claim (+ agentd `/design` with `starter` for a webapp, `/reset-scratch` for `kind="scratch"`); `PATCH` style/palette = agentd `/design` under the turn lock (`409 turn_running`), audit `project.design`; `GET /api/design` serves the catalog; unpublish, budget, one-time host-session URLs, `/download` (.zip). The owner's first open answers `not_started`; a scratch project is published as its files with an optional server (`publishing.static_site_tar`: `api/` stays at `api/`, the rest under `web/dist/`, no build; `require_webapp` only guards style/palette) |
 | `publishing.py` | `POST /api/projects/{pid}/publish`: agentd `/export` → `appcheck` scan → release (orchestrator build + run), or an AI fix turn in the "Tjek før udgivelse" thread (`Turn.publish_attempt`); `after_fix_turn` (called by `TurnManager._run` while it still holds the turn slot) rescans HEAD and releases, retries (`MAX_FIX_ATTEMPTS` = 2) or emits `publish.failed` |
-| `appcheck.py` | The pre-publish static scan of the exported tar: request loops without a delay, `useEffect` without deps, eval/exec, SQL from strings, `shell=True`, keys in code; `fix_prompt` for the AI |
+| `appcheck.py` | The pre-publish static scan of the exported tar: request loops without a delay, `useEffect` without deps, eval/exec, SQL from strings, `shell=True`, keys in code, fonts/stylesheets from font services (`external-font`, GDPR; not silenceable); `fix_prompt` for the AI |
 | `naming.py` | The AI names a Vibe started without a name: after its first `done` turn (`TurnManager._run`, still holding the turn slot) the small model gets the prompt through the egress with the dev token (build budget); set only while `title_state` is still `"default"` (row lock), then `"ai"`, audit `project.rename { by: "ai" }`, SSE `project.updated`. Failures leave the title for the next turn. `sync_page_title`: the app's `<title>` follows the Vibe's title through agentd `POST /title` (create, PATCH, end of every turn, before publish; never fails its caller) |
 | `pool.py` | Warm pool: `claim` (`FOR UPDATE SKIP LOCKED`), `refill_once`/`refill_loop` (advisory lock), stale-image discard |
 | `orchestrator.py` | Podman libpod REST (hardened specs, networks, volumes, rename, publish via volume import, runtime roll, editor replace); `FakeOrchestrator` for tests |
 | `containers.py` | httpx clients for vibe-agentd (:4097, bearer) and opencode serve (:4096, basic) in `vibe-dev` |
-| `threads.py` | Threads (= OpenCode sessions) and `TurnManager`: one turn per project, a persistent queue (edit, delete, send now, paused by Stop), event mapping, commit after turn; a turn's `uploads` (manifests) become an `[Attachment]` text part for the agent (with the public-library path and URL when there is one) with `metadata.vibeUpload`, mapped back to an `upload` part (`public?`) |
-| `files.py` | Files, history, diff, restore via agentd; `/raw` media bytes for the file preview (sandboxed, attachment, nosniff); `commit_turn`; agentd `files.changed` relay; chat attachments: `POST /api/projects/{pid}/uploads` (raw bytes ≤ 25 MB → agentd `/uploads`, Danish errors, audit `project.upload`) and `upload_manifests` for the message route: agentd `POST /uploads/{id}/public` copies a sent image/sound/video/PDF into the app's public library (falls back to `GET` on an older agentd), audit `project.upload.public` |
+| `threads.py` | Threads (= OpenCode sessions) and `TurnManager`: one turn per project, a persistent queue (edit, delete, send now, paused by Stop), event mapping, commit after turn; a turn's `uploads` (manifests) become an `[Attachment]` text part for the agent (with the public-library path and URL when there is one) with `metadata.vibeUpload`, mapped back to an `upload` part (`public?`, `pdfPages?`); a PDF's text (≤ `PDF_TEXT_INLINE`) goes into that note and its page images (≤ `PDF_IMAGES_PER_TURN` per message) follow as `file` parts named `vibe-pdf-…`, read from agentd by `pdf_material` when the turn starts and never mapped into the chat |
+| `files.py` | Files, history, diff, restore via agentd; `/raw` media bytes for the file preview (sandboxed, attachment, nosniff); `commit_turn`; agentd `files.changed` relay; chat attachments: `POST /api/projects/{pid}/uploads` (raw bytes ≤ 25 MB, a `.pdf` ≤ 50 MB → agentd `/uploads`, which reads a PDF's text and page images there; Danish errors in `UPLOAD_ERRORS`, audit `project.upload`) and `upload_manifests` for the message route: agentd `POST /uploads/{id}/public` copies a sent image/sound/video/PDF into the app's public library (falls back to `GET` on an older agentd), audit `project.upload.public` |
 | `events.py` | In-process pub/sub (`project:<pid>`, `members:<pid>`) and SSE helpers |
-| `edge.py` | Caddy `forward_auth` (`/edge/auth/app`, `/edge/auth/preview`), `/auth/app-login`, `/edge/session`, `/edge/tls-ask`, dev view-as. App access by `Project.app_access` (`members` / `miira` / `public`, docs/internal-api.md "App access"): with `miira`, a signed-in non-member gets `viewer` under `local_member_id` with the name from their own login |
+| `edge.py` | Caddy `forward_auth` (`/edge/auth/app`: notes the visitor as an inbound peer, `503 app_stopped` for an app an administrator stopped; `/edge/auth/preview`), `/auth/app-login`, `/edge/session`, `/edge/tls-ask`, dev view-as. App access by `Project.app_access` (`members` / `miira` / `public`, docs/internal-api.md "App access"): with `miira`, a signed-in non-member gets `viewer` under `local_member_id` with the name from their own login |
 | `platform.py` | `/platform/*` for app code via egress (members, members SSE, dev whoami) |
 | `hooks.py` | `/hooks/miira/access-changed` (HMAC + timestamp), cache refresh, notifications |
+| `ops.py` | Miira's Vibe overview (`/admin/v1/projects/*`, contract §8a): ops object (state, patch, risk, firewall), batch of ≤ 50, connections from `app_peers`, stop/start (`app_stopped_at`; one change per project, ≤ 4 s then `409 busy`; the container stop runs after the answer), `record_runtime` (publish, roll), `reconcile_loop` (stops a stopped app's runtime that came back, backfills the runtime image) |
+| `risk.py` | The automatic risk assessment: `facts_from_tar` (at publish: server writes data, AI, web search, server calls, uploads, identity, hosts the pages load from) and `assess` (facts + current `app_access` → `lav`/`mellem`/`høj` and a Danish Markdown summary) |
+| `peerlog.py` | Network peers of published apps: `note` (in memory, per project/direction/UTC day/ip/host), `flush` (upsert into `app_peers`), `flush_loop` (every 30 s, prune hourly, 30-day retention). Used by `edge.py` (inbound) and the egress (outbound) |
 | `clones.py` | Miira's "Lav en kopi" (`/miira/v1/*`, contract §9): clone-token auth (`aud=sloptown-clone`, ≤ 60 s, `jti` single use as `clone:<jti>`), `clone_jobs` (target id = idempotency key), the background copy (source agentd `GET /clone/source` under the turn lock → claim a slot as a `status="cloning"` project → target `/reset-scratch` or `/design`, `/clone/databases`, `/clone/files` fed by the source's `/export` stream → editor restart → `ready`), failure clean-up (`orchestrator.remove_project`), `recover` at start-up (restart from scratch, ≤ 3 attempts), `DELETE` (copies only), the hourly `cleanup_loop` (copies > 24 h whose file the members API 404s) |
 | `internal.py` | `/internal/images/rolled` and the idle-editor image rollover loop |
 | `activity.py` | `touch(pid)` (debounced `last_active_at`), idle-stop loop for `vibe-dev` containers |
@@ -61,6 +65,8 @@ podman run --rm --network host -v $PWD:/src:Z -v sloptown-uv-cache:/root/.cache/
 ```
 
 Control-plane tests: `test_auth`, `test_projects` (incl. pool), `test_publishing`, `test_appcheck`, `test_edge`,
+`test_ops` (operations API: org-admin scope and 404-never-403, bad tokens, batch limits, ops values, risk
+levels, patch level across publish and roll, stop/start/busy, publish racing a stop, reconcile, connections),
 `test_members_hooks`, `test_turns`, `test_files`, `test_internal`, `test_clones` (clone API: tokens, idempotency,
 409/404, failure clean-up, too large, old-image source, DELETE, cancel, restart recovery, orphan clean-up). Fixtures are in
 `tests/a_support.py` (`env` fixture: ASGI client, `FakeMiira` on respx, `FakeOrchestrator`,
@@ -120,7 +126,10 @@ plane must run as container `sloptown-cp` on the same Podman so it can join proj
   network, so Vibes can reach its port; `app.platform_peers_only` answers anything but the
   edge, egress and loopback with 404 (`peers.py`, addresses from Podman). uvicorn runs with
   `--no-proxy-headers` so that check sees the real peer; `X-Forwarded-For` is read only in
-  `audit.client_ip`, and only from those peers.
+  `audit.client_ip`, and only from those peers. `SLOPTOWN_PEER_CONTAINERS` (dev stack only:
+  `deploy/dev-up.sh` sets it to fake Miira, which calls the admin, clone and hook routes
+  directly) lets more containers in without believing their `X-Forwarded-For`; never set
+  it in production.
 - **Platform paths never leave `/platform/`.** Egress adds the internal secret to a Vibe's
   `/platform/*` calls and httpx collapses dot segments, so `egress.app.platform_path` refuses
   any path with `.`/`..`/empty segments or a `%` left after decoding, and
@@ -159,6 +168,15 @@ plane must run as container `sloptown-cp` on the same Podman so it can join proj
   touch a project, so never delete one for a live copy. New per-project state (tables,
   settings) must be decided for copies too: copied (code-like) or reset (data, sharing,
   publishing, budgets, secrets), see contract §9.
+- **An administrator's stop holds until an administrator starts the app.** `app_stopped_at`
+  is checked by the edge (`forward_auth`), the egress (`resolve_token` refuses the runtime
+  token), publishing (`409 app_stopped`, re-checked after the build: `ops.stop_if_stopped`),
+  the image roll (skips it) and `ops.reconcile_loop` (stops the runtime if a reboot started
+  it). New code that starts or recreates a `vibe-run-*` container must respect it too.
+  Stopping never deletes anything.
+- **Peer addresses are personal data.** `app_peers` holds only ip, host, day, count and
+  last seen, is pruned at 30 days, and is read only by `ops.connections`. Don't log the
+  addresses elsewhere or keep them longer.
 - **Audit-log every state change** (`audit()` in the same transaction): login, launch,
   terms, project create/rename/publish/unpublish/restore, thread create/update, turn
   start/finish/stop, host sessions, member changes, image rollouts.
@@ -216,10 +234,11 @@ plane must run as container `sloptown-cp` on the same Podman so it can join proj
 | Module | What |
 |---|---|
 | `sloptown/budgets.py` | Weekly budget engine: window, settings (seeded off), `budget_status`, `decide`, `check_build_allowed`, `record_usage`, `reset`, `grant`, `limited_items` |
-| `sloptown/admin.py` | `router` for `/admin/v1/*` (Miira system-admin backend only). JWT auth dependency `admin_claims` |
-| `sloptown/egress/app.py` | Egress ASGI app on :8200: `/v1/*` inference proxy, `/platform/*` relay, `/search/web` (web search via Brave for the build agent, free, and published apps, metered on the app budget as `brave-search`; `search_results` trims Brave's reply), `/health`. Starts the CONNECT proxy in its lifespan |
-| `sloptown/egress/connect.py` | Raw asyncio CONNECT + absolute-form HTTP forward proxy on `EGRESS_PROXY_PORT` (8201), allowlist only |
-| `sloptown/egress/auth.py` | Project token -> `Caller(project_id, kind)`; kind `dev` = build bucket, `runtime` = app bucket |
+| `sloptown/admin.py` | `router` for `/admin/v1/*` §8 routes (Miira system-admin backend only). JWT auth: `verify_admin` (both roles), dependency `admin_claims` (system-admin) |
+| `sloptown/egress/app.py` | Egress ASGI app on :8200: `/v1/*` inference proxy, `/platform/*` relay, `/search/web` (web search via Brave for the build agent, free, and published apps, metered on the app budget as `brave-search`; `search_results` trims Brave's reply), `/health`. Starts the CONNECT proxy and the peer-log flush loop in its lifespan; notes a runtime token's AI and search calls as outbound peers (`note_outbound`, address from httpx's `network_stream`) |
+| `sloptown/egress/webfetch.py` | `/fetch/web` for the build agent's `web_fetch` (dev token only): URL rules, every resolved address public (`address_allowed`), connection pinned to the checked IP (Host + SNI keep the name), manual redirects re-checked, one total timeout, byte cap, text-like types to text (HTML parser drops scripts, comments and hidden elements), `as=font` returns a font file as base64 |
+| `sloptown/egress/connect.py` | Raw asyncio CONNECT + absolute-form HTTP forward proxy on `EGRESS_PROXY_PORT` (8201), allowlist only; notes a runtime token's upstream address as an outbound peer (`peerlog`) |
+| `sloptown/egress/auth.py` | Project token -> `Caller(project_id, kind)`; kind `dev` = build bucket, `runtime` = app bucket; a stopped app's (`app_stopped_at`) runtime token is refused |
 | `sloptown/egress/limits.py` | In-memory token bucket (RPS), sliding windows (inference, per-host and search RPM), concurrency counter |
 | `sloptown/egress/config.py` | `EgressConfig.load()` from `edge/egress.env` + env overrides; `host_allowed` |
 | `../edge/egress.env` | Throttling defaults (commented) |
@@ -236,7 +255,7 @@ Postgres must be running on 127.0.0.1:55432 (container `sloptown-test-db`, user/
 cd control-plane
 podman run --rm --network host -v $PWD:/src:Z -v sloptown-uv-cache:/root/.cache/uv -w /src \
   -e UV_PROJECT_ENVIRONMENT=/tmp/venv ghcr.io/astral-sh/uv:python3.13-bookworm-slim \
-  uv run pytest -q tests/test_budgets.py tests/test_egress.py tests/test_admin.py
+  uv run pytest -q tests/test_budgets.py tests/test_egress.py tests/test_webfetch.py tests/test_admin.py
 ```
 
 Fixtures are in `tests/b_support.py` (imported explicitly, not via conftest). OpenAI,
@@ -280,14 +299,22 @@ host per minute, per Vibe and across all; 429 with `Retry-After: 60`), `EGRESS_M
 `EGRESS_PROXY_PORT` (0 disables the CONNECT server), `SEARCH_RPM_PER_PROJECT` +
 `SEARCH_RPM_GLOBAL` (web searches per minute by the agent, and by all together; keep the global
 one within the Brave plan), `SEARCH_RPM_PER_APP` (a published app's own window),
-`SEARCH_TOKENS_PER_CALL` (what one app search costs on the app budget). The file is found at
+`SEARCH_TOKENS_PER_CALL` (what one app search costs on the app budget), `FETCH_RPM_PER_PROJECT` +
+`FETCH_RPM_GLOBAL` (pages the build agent opens per minute), `FETCH_MAX_BYTES` (bytes read per page),
+`FETCH_TIMEOUT_SECONDS` (total per fetch, redirects included), `FETCH_MAX_CHARS` (text per reply),
+`FETCH_BLOCKED_NETS` (extra CIDRs never fetched: the host's public addresses). The file is found at
 `SLOPTOWN_EGRESS_ENV_FILE` or `<repo>/edge/egress.env`; real environment variables override it.
 `GET /admin/v1/egress-settings` returns the loaded values (read-only for now).
 
 ### Admin API auth
 
 Bearer JWT from Miira: RS256 via Miira's JWKS (`sloptown.miira.miira.verify`), `aud=sloptown-admin`,
-`role=system-admin`, `jti` required and single-use (stored in `launch_jti` as `admin:<jti>`).
+`jti` required and single-use (stored in `launch_jti` as `admin:<jti>`, expired ones pruned at most
+once a minute). `admin.verify_admin` accepts `role=system-admin` and `role=org-admin` (a school
+administrator; needs a `projects` array of strings, optional string `org`); anything else is
+`401 invalid_token`, as is every other token failure. The §8 routes use `admin_claims`
+(system-admin only, `403` for org-admin); `ops.py` uses `verify_admin` and `ops.visible`, which
+answers `404` for ids outside `projects` (never `403`).
 `settings.admin_allowed_ips` (CIDRs) is checked against `audit.client_ip`: the first
 `X-Forwarded-For` hop when the edge (or loopback) sent the request, the peer otherwise. Every
 write calls `audit(...)` with `actor_kind="admin"` and the admin's `sub`. Reset/grant only
@@ -309,6 +336,13 @@ accept `user+build` or `project+app`.
   subject, bucket and window floor (week start or last reset, so a reset re-arms them),
   and mails `watcherEmails` after commit via `SLOPTOWN_SMTP_*` (unset host = log only).
   A failing check never loses the usage row (separate transaction).
+- Web fetch (`/fetch/web`, `webfetch.py`) is the one place the egress talks to arbitrary
+  hosts, so it must stay SSRF-proof: check **every** address a name resolves to, connect
+  to the checked address (never let httpx resolve the name again), re-check each redirect
+  hop, keep `trust_env=False`, and never open it to runtime tokens. Tests replace
+  `FETCH_RESOLVE` and `FETCH_TRANSPORT`; `test_webfetch.py` lists the address cases. What
+  it returns is untrusted: the MCP tool wraps it, the agents' AGENTS.md say so. Logs carry
+  the host, never the URL.
 - Web search (`/search/web`) needs `SLOPTOWN_BRAVE_API_KEY` in the egress's environment
   (empty = `503 search_unavailable`); `SLOPTOWN_BRAVE_SEARCH_URL` points it elsewhere (the
   e2e stack uses `fake_openai.py`'s fake Brave). Apps may search too

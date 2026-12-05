@@ -37,7 +37,8 @@ def bearer(**kw) -> dict:
 async def test_auth_failures(client):
     assert (await client.get("/admin/v1/budget-settings")).status_code == 401
     assert (await client.get("/admin/v1/budget-settings", headers=bearer(aud="sloptown-launch"))).status_code == 401
-    assert (await client.get("/admin/v1/budget-settings", headers=bearer(role="laerer"))).status_code == 403
+    # Only system-admin and org-admin exist; org-admin is 403 here (test_ops.py).
+    assert (await client.get("/admin/v1/budget-settings", headers=bearer(role="laerer"))).status_code == 401
     assert (await client.get("/admin/v1/budget-settings", headers=bearer(exp_in=-120))).status_code == 401
     other = MiiraKeys()
     assert (await client.get("/admin/v1/budget-settings", headers={"Authorization": f"Bearer {other.token()}"})).status_code == 401
@@ -47,7 +48,7 @@ async def test_replay_rejected(client):
     h = bearer(jti="once")
     assert (await client.get("/admin/v1/budget-settings", headers=h)).status_code == 200
     r = await client.get("/admin/v1/budget-settings", headers=h)
-    assert r.status_code == 401 and r.json()["error"] == "replayed"
+    assert r.status_code == 401 and r.json()["error"] == "invalid_token"
 
 
 async def test_ip_allowlist(client):

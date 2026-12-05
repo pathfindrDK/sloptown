@@ -13,6 +13,7 @@ import asyncio
 import base64
 import logging
 
+from .. import peerlog
 from .auth import resolve_token
 from .config import EgressConfig, host_allowed
 from .limits import Limiter, Throttled
@@ -121,6 +122,9 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, cfg
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=cfg.timeout_seconds)
         except (OSError, asyncio.TimeoutError):
             return await _reply(writer, "502 Bad Gateway")
+        if caller.kind == "runtime":  # the published app's peer, for the administrators' overview
+            peer = up_writer.get_extra_info("peername")
+            peerlog.note(caller.project_id, "outbound", peer[0] if peer else None, host)
         if forward_head is None:
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()

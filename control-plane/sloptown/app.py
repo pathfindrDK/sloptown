@@ -26,6 +26,8 @@ from . import (
     files,
     hooks,
     internal,
+    ops,
+    peerlog,
     peers,
     platform,
     projects,
@@ -80,11 +82,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         tasks.append(asyncio.create_task(internal.editor_rollover_loop(), name="editor-rollover"))
         tasks.append(asyncio.create_task(activity.idle_stop_loop(), name="idle-stop"))
         tasks.append(asyncio.create_task(clones.cleanup_loop(), name="clone-cleanup"))
+        tasks.append(asyncio.create_task(peerlog.flush_loop(), name="peer-log"))
+        tasks.append(asyncio.create_task(ops.reconcile_loop(), name="stopped-apps"))
     try:
         yield
     finally:
         for t in tasks:
             t.cancel()
+        await peerlog.flush()
 
 
 def create_app() -> FastAPI:
@@ -105,6 +110,7 @@ def create_app() -> FastAPI:
         hooks.router,
         internal.router,
         admin.router,  # mounted at /admin/v1 by its own prefix
+        ops.router,  # /admin/v1/projects/*: Miira's Vibe overview (contract §8a)
         clones.router,  # /miira/v1: Miira's "Lav en kopi"
     ):
         app.include_router(r)

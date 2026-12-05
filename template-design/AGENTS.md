@@ -1,7 +1,10 @@
 # template-design/ — design systems and colour palettes for webapp Vibes
 
 A webapp Vibe is built with one **style** (design system) and one **palette**
-(colours). The teacher picks both when starting a Vibe (skipping gives the
+(colours). The style `none` ("Intet tema", `"palette": false` in the catalog) is no
+design system: the teacher describes the look in the chat; its `design.css` maps
+nothing, its starter drops `@miira/vibe/theme.css`, and the studio offers no palette
+for it (one is still stored, so switching to a design system later just works). The teacher picks both when starting a Vibe (skipping gives the
 Miira style and a random palette) and can change them under Indstillinger.
 Baked into `vibe-dev` at `/opt/template-design`, outside `/opt/template`, so
 none of it is copied into a project wholesale.
@@ -46,7 +49,7 @@ images/test/smoke.sh                       # builds every style with a palette i
   plane `projects.style/palette`, the marker). Remove one only after migrating
   the projects that use it.
 - A bridge only maps palette variables; it never introduces a raw colour of its
-  own (`color-mix` of palette colours is fine).
+  own (`color-mix` of palette colours is fine). `none` maps nothing.
 - Bridges select `:root, :root[data-theme]` so they win over theme blocks that
   frameworks or Miira's tokens put on `[data-theme]`.
 - Framework notes, verified against the installed versions:

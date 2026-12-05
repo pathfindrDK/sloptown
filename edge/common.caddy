@@ -63,9 +63,14 @@
 }
 
 # App and preview hosts: <slug>.APPS and preview-<slug>.APPS.
+# Fonts and stylesheets only from the app itself (GDPR): a page that links Google Fonts,
+# Typekit or a CSS CDN makes every pupil's browser send its IP address there, so the
+# browser is told not to (the font falls back to the system's). Inline styles stay
+# allowed (React style={...}, Vite's dev styles). The agent is told to put fonts in
+# the app (template AGENTS.md) and the pre-publish check flags such links (appcheck).
 (apps) {
 	import security_headers
-	header >Content-Security-Policy "frame-ancestors {$STUDIO_ORIGIN} {$MIIRA_ORIGINS}"
+	header >Content-Security-Policy "frame-ancestors {$STUDIO_ORIGIN} {$MIIRA_ORIGINS}; font-src 'self' data:; style-src 'self' 'unsafe-inline'"
 	route {
 		# Per client IP *and* host: a Vibe stuck in a request loop throttles only itself,
 		# not the studio's preview or the other Vibes open in the same school.

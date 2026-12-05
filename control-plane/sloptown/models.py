@@ -1,11 +1,12 @@
 """Database schema. Mirrors the table list in docs/internal-api.md."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -98,6 +99,19 @@ class Project(Base):
     # systems existed (Miira look, no palette until someone picks one).
     style: Mapped[str | None] = mapped_column(String, nullable=True)
     palette: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Operations (ops.py, contract §8a). Set while an administrator (Miira, §8a.5) has
+    # stopped the published app: the edge refuses its host, the runtime is stopped, the
+    # egress refuses its token and publishing waits. Code, data and members stay.
+    app_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The runtime image the published app runs on: its id, the image pipeline's tag
+    # ("20261128-0312", None for a local build) and when the app moved onto it.
+    runtime_image: Mapped[str | None] = mapped_column(String, nullable=True)
+    runtime_patch_level: Mapped[str | None] = mapped_column(String, nullable=True)
+    runtime_patched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # What the automatic risk check (risk.py) read from the published code, and when it
+    # was last assessed (publish, or a change of who can open the app).
+    risk_facts: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    risk_assessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     active_turn_sub: Mapped[str | None] = mapped_column(String, nullable=True)
     # Set by Stop while messages wait, so stopping never starts the next turn by itself.
     queue_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
@@ -279,3 +293,20 @@ class HostSession(Base):
     kind: Mapped[str] = mapped_column(String)  # app|preview
     created_at: Mapped[datetime] = _now()
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AppPeer(Base):
+    """Network peers of a published app, one row per project, direction, UTC day, address
+    and host name (peerlog.py). `count` is requests (inbound, through the edge) or calls
+    and tunnels (outbound, through the egress). Personal data: pruned after 30 days."""
+
+    __tablename__ = "app_peers"
+    project_id: Mapped[str] = mapped_column(String, primary_key=True)
+    direction: Mapped[str] = mapped_column(String, primary_key=True)  # inbound|outbound
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    ip: Mapped[str] = mapped_column(String, primary_key=True)
+    host: Mapped[str] = mapped_column(String, primary_key=True, default="")  # "" = none
+    count: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_app_peers_day", "day"),)

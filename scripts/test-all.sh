@@ -59,7 +59,7 @@ suite template-api  "${PY[@]}" -w /src/template $UV uv run -q --no-project --wit
                       --with ../sdk/python --with pytest --with respx pytest -q -p no:cacheprovider tests
 suite studio        "${JS[@]}" -w /src/studio $NODE sh -c 'npm ci --silent && npm run typecheck && npm test && npm run build'
 suite vibe-agentd   "${PY[@]}" -w /src/images/vibe-agentd $UV sh -c \
-                      'apt-get -qq update && apt-get -qq install -y git >/dev/null && uv run -q pytest -q -p no:cacheprovider'
+                      'apt-get -qq update && apt-get -qq install -y git poppler-utils >/dev/null && uv run -q pytest -q -p no:cacheprovider'
 suite design-sync   design/test/test-sync.sh
 suite template-design "${PY[@]}" -w /src $UV python -I template-design/build.py --check
 suite edge-gate     "${PY[@]}" -w /src/edge $UV uv run -q --no-project --with pytest pytest -q -p no:cacheprovider test/test_gate.py

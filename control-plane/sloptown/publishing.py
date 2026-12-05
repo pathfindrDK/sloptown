@@ -20,6 +20,7 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from . import ops, risk
 from .access import require_project
 from .appcheck import Finding, fix_prompt, scan_tar
 from .audit import audit
@@ -111,7 +112,12 @@ async def release(db: Any, project: Project, actor_sub: str, sha: str, tar: byte
     is published as its files, as they are: nothing to build."""
     pid = project.id
     assert project.token_seed and project.network_name and project.volume_name
+    refuse_if_stopped(project)
     build = is_webapp(project)
+    try:
+        facts = risk.facts_from_tar(tar, project.kind)
+    except (tarfile.TarError, OSError):
+        facts = None
     if not build:
         tar = static_site_tar(tar)
     try:
@@ -122,7 +128,12 @@ async def release(db: Any, project: Project, actor_sub: str, sha: str, tar: byte
         raise ApiError(422, "build_failed", "Appen kunne ikke bygges. Bed AI'en rette fejlen og prøv igen.", log=e.log) from e
     project.published_sha = sha
     project.published_at = datetime.now(UTC)
-    audit(db, "project.publish", actor_sub=actor_sub, project_id=pid, details={"sha": sha}, request=request)
+    project.risk_facts = facts
+    project.risk_assessed_at = project.published_at if facts is not None else None
+    await ops.record_runtime(project)
+    # An administrator may have stopped the app while it was being built: keep it stopped.
+    stopped = await ops.stop_if_stopped(db, project)
+    audit(db, "project.publish", actor_sub=actor_sub, project_id=pid, details={"sha": sha, "appStopped": stopped}, request=request)
     await db.commit()
     url = host_url(project.slug) + "/"
     hub.publish(f"project:{pid}", "project.published", {"publishedSha": sha, "url": url})
@@ -153,9 +164,18 @@ async def start_fix(
     return data
 
 
+def refuse_if_stopped(project: Project) -> None:
+    if project.app_stopped_at is not None:
+        raise ApiError(
+            409, "app_stopped",
+            "En administrator har stoppet appen. Den kan ikke udgives igen, før en administrator starter den.",
+        )
+
+
 @router.post("/api/projects/{pid}/publish")
 async def publish(pid: str, body: PublishBody, principal: CurrentPrincipal, db: Db, request: Request, response: Response) -> dict[str, Any]:
     project, _ = await require_project(db, principal, pid, "editor")
+    refuse_if_stopped(project)
     if await pending_fix(db, pid):
         raise ApiError(409, "publish_pending", "Appen bliver allerede tjekket og udgivet")
     # The tab shows the Vibe's name: an app published (or made) before the page title

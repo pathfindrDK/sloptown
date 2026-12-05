@@ -199,6 +199,22 @@ def test_design_starter_lays_a_style_over_a_fresh_project(fresh, tmp_path):
     assert agentd.only_platform_commits()
 
 
+def test_design_starter_with_no_theme(fresh, tmp_path):
+    r = fresh.post("/design", json={"style": "none", "palette": "hav", "starter": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["message"] == "Start uden tema" and r.json()["style"] == "none"
+    src = tmp_path / "web" / "src"
+    main = (src / "main.tsx").read_text()
+    assert "theme.css" not in main and "bootstrap" not in main
+    assert main.index('"./palette.css"') < main.index('"./design.css"') < main.index('"./styles.css"')
+    assert "--miira" not in (src / "styles.css").read_text()
+    assert (tmp_path / "DESIGN.md").read_text().startswith("# Design: no theme")
+    assert fresh.post("/export", json={"sha": r.json()["sha"]}).status_code == 200
+    # Later a design system can be switched on, and off again.
+    assert fresh.post("/design", json={"style": "miira"}).json()["message"] == "Design: Miira med farverne Hav"
+    assert fresh.post("/design", json={"style": "none"}).json()["message"] == "Design: intet tema"
+
+
 def test_design_starter_never_overwrites_work(fresh, tmp_path):
     (tmp_path / "web" / "src" / "App.tsx").write_text("export default 2\n")
     fresh.post("/commit", json={"message": "AI", "trailers": {"Vibe-Thread": "t1"}})
@@ -544,3 +560,90 @@ def test_copy_refuses_work_bad_trees_and_oversize(tmp_path, monkeypatch):
     assert t.post("/clone/databases", json={"databases": [{"name": "../x", "schema": []}]}).status_code == 422
     (agentd.WORKSPACE / "web" / "App.tsx").write_text("work\n")
     assert t.post("/clone/databases", json={"databases": []}).status_code == 409, "uncommitted work"
+
+
+# ---------------------------------------------------------------- PDFs
+
+def make_pdf(pages: list[str]) -> bytes:
+    """A small valid PDF, one line of Helvetica text per page (no dependencies)."""
+    objs: list[bytes] = []
+    n = len(pages)
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(n))
+    objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode())
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    for i, text in enumerate(pages):
+        content = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET".encode("latin-1")
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * i} 0 R >>".encode())
+        objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+needs_poppler = pytest.mark.skipif(subprocess.run(["sh", "-c", "command -v pdftoppm"], capture_output=True).returncode != 0,
+                                   reason="poppler-utils not installed (vibe-dev has it; test-all.sh installs it)")
+
+
+@needs_poppler
+def test_pdf_upload_gets_text_and_page_images(client, tmp_path):
+    r = client.post("/uploads", params={"name": "Brøker i 5. klasse.pdf"}, content=make_pdf(["Halvdelen er en brok", "Side to"]))
+    assert r.status_code == 200, r.text
+    m = r.json()
+    pdf = m["pdf"]
+    assert pdf["pages"] == 2 and pdf["imagePages"] == 2 and pdf["scanned"] is False
+    assert pdf["images"] == ["sider/side-01.jpg", "sider/side-02.jpg"]
+    assert m["files"] == ["Brøker i 5. klasse.pdf"] and m["fileCount"] == 1
+    text = client.get(f"/uploads/{m['id']}/pdf/text")
+    assert text.status_code == 200 and "Halvdelen er en brok" in text.text and "Side to" in text.text
+    assert (tmp_path / m["dir"] / pdf["text"]).is_file()
+    img = client.get(f"/uploads/{m['id']}/pdf/pages/1")
+    assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg" and img.content[:2] == b"\xff\xd8"
+    assert client.get(f"/uploads/{m['id']}/pdf/pages/3").status_code == 404
+    assert client.get(f"/uploads/{m['id']}/pdf/pages/21").status_code == 422
+    # Still sent to the public library as the PDF itself.
+    assert client.post(f"/uploads/{m['id']}/public").json()["public"] == "web/public/Brøker-i-5.-klasse.pdf"
+
+
+@needs_poppler
+def test_pdf_only_the_first_pages_become_images(client):
+    m = client.post("/uploads", params={"name": "lang.pdf"}, content=make_pdf([f"Side {i}" for i in range(1, 26)])).json()
+    assert m["pdf"]["pages"] == 25 and m["pdf"]["imagePages"] == agentd.PDF_PAGE_IMAGES == 20
+    assert m["pdf"]["images"][-1] == "sider/side-20.jpg"
+    assert "Side 25" in client.get(f"/uploads/{m['id']}/pdf/text").text
+
+
+@needs_poppler
+def test_pdf_errors(client, tmp_path, monkeypatch):
+    assert client.post("/uploads", params={"name": "x.pdf"}, content=b"<html>not a pdf").json()["detail"] == "bad_pdf"
+    r = client.post("/uploads", params={"name": "x.pdf"}, content=b"%PDF-1.4\n garbage garbage")
+    assert r.status_code == 400 and r.json()["detail"] == "bad_pdf"
+    # 50 MB for a PDF, 25 MB for anything else.
+    monkeypatch.setattr(agentd, "UPLOAD_MAX", 10)
+    monkeypatch.setattr(agentd, "PDF_MAX", 20)
+    assert client.post("/uploads", params={"name": "a.txt"}, content=b"x" * 15).json()["detail"] == "too_large"
+    assert client.post("/uploads", params={"name": "a.pdf"}, content=b"%PDF-" + b"x" * 30).json()["detail"] == "pdf_too_large"
+    assert not (tmp_path / ".uploads").exists() or all(p.name.endswith(".json") is False for p in (tmp_path / ".uploads").iterdir())
+
+
+def test_encrypted_pdf_is_refused(client, monkeypatch):
+    def fake(args):
+        return subprocess.CompletedProcess(args, 1, b"", b"Command Line Error: Incorrect password\n")
+
+    monkeypatch.setattr(agentd, "_poppler", fake)
+    r = client.post("/uploads", params={"name": "hemmelig.pdf"}, content=b"%PDF-1.7 ...")
+    assert r.status_code == 400 and r.json()["detail"] == "encrypted_pdf"
+
+
+def test_pdf_text_and_pages_of_other_uploads_are_404(client):
+    m = client.post("/uploads", params={"name": "a.txt"}, content=b"x").json()
+    assert client.get(f"/uploads/{m['id']}/pdf/text").status_code == 404
+    assert client.get(f"/uploads/{m['id']}/pdf/pages/1").status_code == 404

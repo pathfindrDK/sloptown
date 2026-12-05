@@ -200,6 +200,13 @@ def test_admin_call_signs_jwt(client):
     assert claims["sub"] == service_sub("u-admin") and claims["role"] == "system-admin"
     assert claims["exp"] - claims["iat"] <= 60
     assert client.post("/admin/vibe/call", json={"method": "GET", "path": "/api/projects"}).status_code == 400
+    with respx.mock:
+        route = respx.get(f"{STUDIO}/admin/v1/projects/f1/ops").respond(200, json={"state": "running"})
+        body = {"method": "GET", "path": "/admin/v1/projects/f1/ops", "orgAdmin": {"org": "o1", "projects": ["f1"]}}
+        assert client.post("/admin/vibe/call", json=body).json() == {"status": 200, "body": {"state": "running"}}
+        token = route.calls.last.request.headers["authorization"][7:]
+    claims = verify(token, "sloptown-admin", client)
+    assert (claims["role"], claims["org"], claims["projects"]) == ("org-admin", "o1", ["f1"])
 
 
 async def test_webhook_retries():

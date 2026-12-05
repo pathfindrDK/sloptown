@@ -42,7 +42,8 @@ deploy or a republish.
 
 Studio host:
 - `/api/* /auth/* /hooks/* /admin/v1/* /miira/v1/*` → control plane (`flush_interval -1` for SSE).
-  `/admin/v1/*` answers 403 unless the client IP is in `ADMIN_ALLOWED_IPS`. `/miira/v1/*` (the
+  `/admin/v1/*` answers 403 unless the client IP is in `ADMIN_ALLOWED_IPS` (the §8 admin API
+  and the Vibe overview's operations API, §8a: same Miira backend, same allowlist). `/miira/v1/*` (the
   clone API, `docs/miira-integration.md` §9) has no IP allowlist: every call carries a
   single-use Miira-signed JWT, and Miira's preview servers must reach it too.
 - Everything else: SPA from `/srv/studio` with `index.html` fallback; `/assets/*` cached immutable.
@@ -54,12 +55,20 @@ App and preview hosts (`<slug>.APPS`, `preview-<slug>.APPS`):
 3. `/_vibe/session` → cp `/edge/session?<query>` (sets the host-only cookie);
 4. `forward_auth` to cp `/edge/auth/preview` or `/edge/auth/app`, copying
    `X-Vibe-Edge-Secret X-Vibe-User X-Vibe-Name X-Vibe-Role X-Vibe-Classes X-Vibe-Upstream`.
-   A non-2xx answer (302 to `/auth/app-login`, 403) goes straight to the client;
+   A non-2xx answer (302 to `/auth/app-login`, 403, `503 app_stopped` for an app an
+   administrator stopped) goes straight to the client. The control plane reads the
+   visitor's address from the `X-Forwarded-For` that `forward_auth` sets (inbound peers
+   for Miira's overview), so never pass a client's own `X-Forwarded-For` through;
 5. `reverse_proxy {http.request.header.X-Vibe-Upstream}`, removing
    `X-Vibe-Upstream`/`X-Vibe-View-As`; websockets (Vite HMR) pass through.
 
 Both: `Content-Security-Policy: frame-ancestors …` set after the upstream
-(`>` prefix), so apps cannot loosen it; rate limits: studio 1200/min per client IP,
+(`>` prefix), so apps cannot loosen it. App and preview hosts add
+`font-src 'self' data:; style-src 'self' 'unsafe-inline'`: no fonts or stylesheets
+from Google Fonts or any other server (GDPR: every pupil's browser would send its IP
+there). Inline styles stay allowed (React `style={}`, Vite's dev styles). Never widen
+it with a font CDN; the agent puts fonts in the app (`template/AGENTS.md` rule 3) and
+publishing flags font links (`appcheck` `external-font`). Rate limits: rate limits: studio 1200/min per client IP,
 apps 6000/min per client IP **and host** (`app_ip` keyed `"{remote_host} {host}"`).
 Keying apps by host matters: with one bucket per IP, a Vibe polling ~10/s used up a
 teacher's whole budget and the studio's `preview-*` iframe got 429s too. Request

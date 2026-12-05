@@ -5,7 +5,7 @@ FROM ${BASE_IMAGE}
 ARG OPENCODE_VERSION=1.19.4
 ARG DEBIAN_FRONTEND=noninteractive
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep \
+RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}" && rm -rf /root/.npm
 

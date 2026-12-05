@@ -38,7 +38,9 @@ PIPELINE_GIT_PULL=0 deploy/pipeline/nightly.sh --no-push       # everything, no 
    fake-miira). It clones the repo to `/mnt/encrypted-at-rest/sloptown-home/sloptown`;
    everything below runs from that clone.
 3. Fill `/etc/sloptown/sloptown.env` (every `CHANGE_ME`; `openssl rand -hex 32`
-   for secrets) and review `/etc/sloptown/egress.env`. For the wildcard
+   for secrets; `FETCH_BLOCKED_NETS` = this host's public IPv4/IPv6, so the agent's
+   `web_fetch` never opens them) and review `/etc/sloptown/egress.env` (an existing
+   one lacks the `FETCH_*` keys: the defaults in `egress/config.py` apply). For the wildcard
    certificate, put `fullchain.pem` and `priv.pem` in `/etc/sloptown/tls`
    (owned by `sloptown`, key mode 600) and set `TLS_MODE=file`.
 4. Read the bootstrap's gVisor line. If rootless `runsc` failed, set
@@ -63,7 +65,10 @@ is skipped until it is mounted (drop-in from bootstrap). Follow
 systemctl start sloptown-nft.service user@$(id -u sloptown).service
 ```
 
-Quadlet units start with the user manager. Nothing reboots on its own:
+Quadlet units start with the user manager. `podman-restart.service` also starts the
+`vibe-run-*` runtimes of apps an administrator stopped (Miira's Vibe overview); the edge
+refuses them at once and the control plane stops them again within ~10 s of starting
+(`ops.reconcile_loop`). Nothing reboots on its own:
 unattended-upgrades runs with `Automatic-Reboot "false"`. Plan kernel-update
 reboots so someone is there to unlock.
 
@@ -78,7 +83,7 @@ even without code changes, so distro and base-image patches land daily:
 4. `images/test/smoke.sh`, `edge/test/validate.sh`, `deploy/test/platform-smoke.sh`;
 5. tag `:latest`, push both tags;
 6. `podman auto-update --rollback=true`: restarts quadlet units whose `:latest` changed and rolls a unit back if it fails its health check;
-7. `POST /internal/images/rolled` on the control plane (via `podman exec sloptown-cp`): recycle unclaimed pool slots, roll published runtimes one at a time, replace idle editors;
+7. `POST /internal/images/rolled` on the control plane (via `podman exec sloptown-cp`): recycle unclaimed pool slots, roll published runtimes one at a time (not apps an administrator stopped; the image's `sloptown.tag` becomes the app's `patch_level` in Miira's overview), replace idle editors;
 8. keep the newest 7 dated tags locally.
 
 A failure at any step stops the run before the push, and the unit shows as

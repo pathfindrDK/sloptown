@@ -128,6 +128,7 @@ r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' 
 check "an app's own Cache-Control wins" '[[ "${r,,}" == *"cache-control: max-age=60"* && "${r,,}" != *"no-cache"* ]]'
 r=$(c -i -H 'Host: myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_app=ok' $E/hello)
 check "app CSP frame-ancestors" '[[ "$r" == *"frame-ancestors http://studio.sloptown.localhost:8080 http://miira.sloptown.localhost:8080"* ]]'
+check "app CSP: fonts and styles only from the app" '[[ "$r" == *"font-src '"'"'self'"'"' data:; style-src '"'"'self'"'"' '"'"'unsafe-inline'"'"'"* ]]'
 r=$(c -H 'Host: preview-myapp.apps.sloptown.localhost:8080' -H 'Cookie: vibe_view_as=viewer' -H 'X-Vibe-View-As: owner' $E/)
 check "preview uses /edge/auth/preview and view-as cookie" '[[ "$r" == *"\"x-vibe-user\": \"dev-viewer\""* ]]'
 r=$(c -H 'Host: preview-myapp.apps.sloptown.localhost:8080' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \

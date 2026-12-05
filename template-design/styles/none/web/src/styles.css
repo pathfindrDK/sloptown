@@ -1,0 +1,15 @@
+/* App styles. No theme: the teacher describes the look (see DESIGN.md). Plain until then. */
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+}
+
+body {
+  margin: 0;
+}
+
+.side {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 32px 16px;
+}

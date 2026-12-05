@@ -469,3 +469,60 @@ async def test_search_limiter_global():
         raise AssertionError("expected Throttled")
     except Exception as exc:
         assert exc.reason == "search_rpm_global"
+
+
+# --- operations: stopped apps and outbound peers (ops.py, peerlog.py) -----------------
+
+
+async def test_a_stopped_apps_runtime_token_is_refused(setup, db):
+    from datetime import UTC, datetime
+
+    from sloptown.egress import auth as egress_auth
+    from sloptown.models import Project
+
+    (await db.get(Project, "p1")).app_stopped_at = datetime.now(UTC)
+    await db.commit()
+    egress_auth.clear_cache()
+    assert (await setup.get("/search/web?q=x", headers=auth("run-tok"))).status_code == 401
+    assert await egress_auth.resolve_token("dev-tok") is not None  # the studio keeps working
+
+
+async def test_outbound_peers_of_the_published_app(setup, db):
+    from sloptown import peerlog
+    from sloptown.models import AppPeer
+
+    peerlog.reset()
+
+    class Stream:
+        def get_extra_info(self, name):
+            return ("162.159.140.245", 443) if name == "server_addr" else None
+
+    resp = httpx.Response(200, extensions={"network_stream": Stream()})
+    assert egress.upstream_ip(resp) == "162.159.140.245"
+    assert egress.upstream_ip(httpx.Response(200)) is None
+    egress.note_outbound(egress.Caller("p1", "runtime"), resp, "https://api.openai.com/v1/chat/completions")
+    egress.note_outbound(egress.Caller("p1", "dev"), resp, "https://api.openai.com/v1/chat/completions")  # the agent's
+    assert peerlog.pending() == 1
+
+    async def echo(r, w):
+        w.write(b"ok")
+        await w.drain()
+        w.close()
+
+    target = await asyncio.start_server(echo, "127.0.0.1", 0)
+    tport = target.sockets[0].getsockname()[1]
+    cfg = EgressConfig(allowlist=["127.0.0.1"], timeout_seconds=5)
+    proxy = await start_connect_proxy("127.0.0.1", 0, cfg, Limiter(cfg))
+    pport = proxy.sockets[0].getsockname()[1]
+    try:
+        for tok in ("run-tok", "dev-tok"):
+            basic = base64.b64encode(f"vibe:{tok}".encode()).decode()
+            data, _, w = await _proxy_request(pport, f"CONNECT 127.0.0.1:{tport} HTTP/1.1\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode())
+            assert data.startswith(b"HTTP/1.1 200")
+            w.close()
+    finally:
+        proxy.close()
+        target.close()
+    await peerlog.flush()
+    rows = {(r.ip, r.host, r.count) for r in (await db.execute(select(AppPeer).where(AppPeer.direction == "outbound"))).scalars()}
+    assert rows == {("162.159.140.245", "api.openai.com", 1), ("127.0.0.1", "127.0.0.1", 1)}

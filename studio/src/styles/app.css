@@ -2193,6 +2193,23 @@ textarea.field {
   border: 1px solid var(--pv-border);
 }
 
+/* No theme: the browser's own look (square, thin borders, system font). Its colours
+   are the plain mock's (DesignPreview PLAIN). */
+.design-preview[data-style="none"] {
+  --pv-font: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --pv-radius: 2px;
+  --pv-card-radius: 0;
+  --pv-card-shadow: none;
+  --pv-btn-radius: 2px;
+  --pv-btn-weight: 400;
+  --pv-btn-shadow: none;
+  --pv-chip-radius: 0;
+}
+.design-preview[data-style="none"] .design-preview__chip {
+  background: transparent;
+  border: 1px solid var(--pv-border);
+}
+
 .settings__design {
   display: flex;
   flex-wrap: wrap;

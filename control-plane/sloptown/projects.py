@@ -74,6 +74,9 @@ def project_json(p: Project, role: str) -> dict[str, Any]:
         "previewUrl": host_url(p.slug, preview=True) + "/",
         "appUrl": host_url(p.slug) + "/" if p.published_sha else None,
         "publishedSha": p.published_sha,
+        # An administrator stopped the published app (ops.py): it is offline and can't be
+        # published again until an administrator starts it.
+        "appStopped": p.app_stopped_at is not None,
         "public": (p.app_access or "members") == "public",
         "access": p.app_access or "members",
         "description": p.description,
@@ -340,6 +343,8 @@ async def patch_project(pid: str, body: PatchBody, principal: CurrentPrincipal, 
         old_access = project.app_access
         project.app_access = access
         project.public = access == "public"
+        if project.risk_facts is not None:
+            project.risk_assessed_at = datetime.now(UTC)  # the risk level depends on who can open it
         audit(db, "project.visibility", actor_sub=principal.sub, project_id=pid,
               details={"from": old_access, "access": access, "public": project.public}, request=request)
     if (body.style is not None and body.style != project.style) or (

@@ -181,9 +181,14 @@ def miira_share_with_class(c: httpx.Client, fid: str) -> int:
     return klass["studentCount"]
 
 
-def admin_call(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+def admin_call(method: str, path: str, body: Any = None, org_admin: dict[str, Any] | None = None) -> tuple[int, Any]:
+    """Through Miira's backend. `org_admin={org, projects}`: a school administrator's
+    token (contract §8a; fake Miira only)."""
     url = f"{MIIRA}/api/sysadmin/vibe/call" if REAL_MIIRA else f"{MIIRA}/admin/vibe/call"
-    r = ok(S["admin"].post(url, json={"method": method, "path": path, "body": body}))
+    call: dict[str, Any] = {"method": method, "path": path, "body": body}
+    if org_admin is not None:
+        call["orgAdmin"] = org_admin
+    r = ok(S["admin"].post(url, json=call))
     return r["status"], r["body"]
 
 
@@ -362,6 +367,36 @@ def test_05b_agent_searches_the_web():
     assert f"Fundet: {marker}" in parts[-1]["output"] and "https://example.org/e2e" in parts[-1]["output"], parts[-1]
 
 
+def test_05c_agent_fetch_cannot_reach_the_platform():
+    """The agent's web_fetch tool (MCP in vibe-dev) -> egress /fetch/web, aimed at the control
+    plane's internal address: refused by the egress's address check, never fetched."""
+    st, pid = S["studio"], S["fid"]
+    finished: list[dict] = []
+
+    def listen() -> None:
+        with st.stream("GET", f"{STUDIO}/api/projects/{pid}/events", timeout=TURN_TIMEOUT + 30) as r:
+            name = None
+            for line in r.iter_lines():
+                if line.startswith("event:"):
+                    name = line[6:].strip()
+                elif line.startswith("data:") and name == "turn.finished":
+                    finished.append(json.loads(line[5:]))
+                    return
+
+    t = threading.Thread(target=listen, daemon=True)
+    t.start()
+    time.sleep(1)
+    marker = f"E2E-FETCH-{uuid.uuid4().hex[:8]}"
+    ok(st.post(f"{STUDIO}/api/threads/{S['thread']}/messages", json={"text": f"Hent siden {marker}"}), 202)
+    t.join(TURN_TIMEOUT)
+    assert finished and finished[0]["status"] == "done", finished
+    msgs = ok(st.get(f"{STUDIO}/api/threads/{S['thread']}/messages"))
+    parts = [p for m in msgs for p in m.get("parts", [])
+             if p.get("type") == "tool" and "fetch" in p.get("tool", "") and marker in json.dumps(p.get("input"))]
+    assert parts, [p.get("tool") for m in msgs for p in m.get("parts", []) if p.get("type") == "tool"]
+    assert "internt eller privat netværk" in (parts[-1].get("output") or ""), parts[-1]
+
+
 # --- 6-7: publish and the app as owner ----------------------------------------------------
 
 
@@ -484,6 +519,54 @@ def test_10_admin_usage_and_budget_limits():
         settings["build"]["byRole"]["laerer"] = {"nerfLimitTokens": None, "hardLimitTokens": None}
         settings["app"]["perProject"] = {"nerfLimitTokens": None, "hardLimitTokens": None}
         admin_call("PUT", "/admin/v1/budget-settings", settings)
+
+
+def test_10b_admin_overview_stop_and_start():
+    """Miira's Vibe overview (contract §8a): ops of the published app, its peers, the
+    org-admin scope, and stop/start with the app offline in between and back with its data."""
+    st, app, pid = S["studio"], S["app"], S["fid"]
+    status, ops = admin_call("GET", f"/admin/v1/projects/{pid}/ops")
+    assert status == 200 and ops["state"] == "running", ops
+    assert ops["patched_at"] and ops["patched_at"].endswith("Z"), ops
+    assert ops["risk"]["level"] in ("lav", "mellem", "høj") and ops["risk"]["summary_md"], ops
+    assert ops["firewall"][0] == {"port": 443, "protocol": "tcp", "direction": "inbound", "peer": None}, ops
+    status, batch = admin_call("GET", f"/admin/v1/projects/ops?ids={pid},no-such-vibe")
+    assert status == 200 and list(batch["items"]) == [pid], batch
+
+    # The app was opened (test 7) and called the AI (test 10): both directions are logged,
+    # written every 30 s.
+    def peers(direction: str):
+        status, body = admin_call("GET", f"/admin/v1/projects/{pid}/connections?direction={direction}&days=1")
+        assert status == 200, body
+        return body if body["total"] else None
+    inbound = wait_for(lambda: peers("inbound"), 60, "inbound peers")
+    assert inbound["items"][0]["ip"] and inbound["items"][0]["count"] >= 1, inbound
+    outbound = wait_for(lambda: peers("outbound"), 60, "outbound peers")
+    assert outbound["items"][0]["host"], outbound
+
+    if not REAL_MIIRA:
+        scoped = {"org": "e2e-org", "projects": ["someone-elses-vibe"]}
+        assert admin_call("GET", f"/admin/v1/projects/{pid}/ops", org_admin=scoped)[0] == 404
+        assert admin_call("POST", f"/admin/v1/projects/{pid}/state", {"state": "stopped"}, org_admin=scoped)[0] == 404
+        assert admin_call("GET", "/admin/v1/budget-settings", org_admin={**scoped, "projects": [pid]})[0] == 403
+        status, mine = admin_call("GET", f"/admin/v1/projects/{pid}/ops", org_admin={**scoped, "projects": [pid]})
+        assert status == 200 and mine["state"] == "running", mine
+
+    status, body = admin_call("POST", f"/admin/v1/projects/{pid}/state", {"state": "stopped"})
+    assert status == 200 and body == {"state": "stopped"}, body
+    r = app.get(f"{S['app_url']}/api/hej")
+    assert r.status_code == 503 and r.json()["error"] == "app_stopped", r.text[:200]
+    r = st.post(f"{STUDIO}/api/projects/{pid}/publish", json={"sha": S["turn_sha"]})
+    assert r.status_code == 409 and r.json()["error"] == "app_stopped", r.text
+    assert ok(st.get(f"{STUDIO}/api/projects/{pid}"))["appStopped"] is True
+    assert admin_call("GET", f"/admin/v1/projects/{pid}/ops")[1]["firewall"] == []
+
+    status, body = wait_for(lambda: (x := admin_call("POST", f"/admin/v1/projects/{pid}/state", {"state": "running"}))[0] != 409 and x,
+                            30, "start")
+    assert status == 200 and body == {"state": "running"}, body
+    who = wait_for(lambda: (x := app.get(f"{S['app_url']}/api/hej")).status_code == 200 and x.json(), 60, "app back")
+    assert who["bruger"]["name"] == TEACHER_NAME and who["bruger"]["role"] == "owner"
+    assert ok(st.get(f"{STUDIO}/api/projects/{pid}"))["appStopped"] is False
 
 
 # --- 11: "fra bunden" -----------------------------------------------------------------------

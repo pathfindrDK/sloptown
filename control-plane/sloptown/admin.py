@@ -1,10 +1,11 @@
-"""SlopTown admin API (/admin/v1/*), called only by Miira's backend for its system-admin UI.
+"""SlopTown admin API (/admin/v1/*), called only by Miira's backend for its admin UIs.
 
-Auth: RS256 JWT from Miira's JWKS, aud=sloptown-admin, role=system-admin, short
-lived, single use (jti stored in launch_jti with an "admin:" prefix). Optionally
-the source IP must be in settings.admin_allowed_ips (the edge enforces this too).
-Every write is audit-logged with the acting admin's sub. Contract:
-docs/miira-integration.md §8.
+Auth: RS256 JWT from Miira's JWKS, aud=sloptown-admin, short lived, single use (jti
+stored in launch_jti with an "admin:" prefix). Optionally the source IP must be in
+settings.admin_allowed_ips (the edge enforces this too). Every write is audit-logged
+with the acting admin's sub. Roles: `system-admin` reaches every route here and in
+ops.py; `org-admin` (a school administrator) only ops.py's operations routes, and only
+for the project ids in its `projects` claim. Contract: docs/miira-integration.md §8, §8a.
 """
 
 import ipaddress
@@ -14,7 +15,7 @@ from typing import Annotated, Any, Literal
 import jwt
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,28 +45,64 @@ def _ip_allowed(ip: str | None, allowed: list[str]) -> bool:
     return any(addr in ipaddress.ip_network(net, strict=False) for net in allowed)
 
 
-async def admin_claims(request: Request, db: Db) -> dict[str, Any]:
-    """Dependency: verified admin JWT claims, or ApiError 401/403."""
+ROLES = ("system-admin", "org-admin")
+JTI_PRUNE_EVERY = timedelta(minutes=1)
+_last_jti_prune: datetime | None = None
+
+
+def _invalid(message: str) -> ApiError:
+    return ApiError(401, "invalid_token", message)
+
+
+async def verify_admin(request: Request, db: AsyncSession) -> dict[str, Any]:
+    """Verified admin JWT claims of either role, or ApiError 401/403.
+
+    `system-admin` reaches everything. `org-admin` (a school administrator, contract
+    §8a.1) must carry `projects`, the list of project ids it may touch (strings); its
+    `org` is for logs only. The jti is single use for both."""
+    global _last_jti_prune
     if not _ip_allowed(client_ip(request), get_settings().admin_allowed_ips):
         raise ApiError(403, "forbidden_ip", "Adgang nægtet fra denne adresse.")
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
-        raise ApiError(401, "unauthorized", "Mangler admin-token.")
+        raise _invalid("Mangler admin-token.")
     try:
         claims = await miira.verify(header[7:].strip(), AUDIENCE)
     except (jwt.PyJWTError, MiiraError) as exc:
-        raise ApiError(401, "unauthorized", f"Ugyldigt admin-token: {exc}") from exc
-    if claims.get("role") != "system-admin":
-        raise ApiError(403, "forbidden", "Kun systemadministratorer.")
+        raise _invalid(f"Ugyldigt admin-token: {exc}") from exc
+    role = claims.get("role")
+    if role not in ROLES:
+        raise _invalid("Ukendt rolle i admin-token.")
+    if role == "org-admin":
+        projects = claims.get("projects")
+        if not isinstance(projects, list) or not all(isinstance(p, str) for p in projects):
+            raise _invalid("Admin-token mangler en liste af projekter.")
+        if not isinstance(claims.get("org", ""), str):
+            raise _invalid("Ugyldig org i admin-token.")
     jti = claims.get("jti")
-    if not jti:
-        raise ApiError(401, "unauthorized", "Admin-token mangler jti.")
+    if not jti or not isinstance(jti, str):
+        raise _invalid("Admin-token mangler jti.")
+    now = datetime.now(UTC)
     try:
         async with db.begin_nested():
             db.add(LaunchJti(jti=f"admin:{jti}", exp=datetime.fromtimestamp(claims["exp"], UTC)))
     except IntegrityError as exc:
-        raise ApiError(401, "replayed", "Admin-token er allerede brugt.") from exc
+        raise _invalid("Admin-token er allerede brugt.") from exc
+    # Miira mints a token per call (three per detail view): keep the replay table small.
+    if _last_jti_prune is None or now - _last_jti_prune >= JTI_PRUNE_EVERY:
+        _last_jti_prune = now
+        await db.execute(
+            delete(LaunchJti).where(LaunchJti.jti.like("admin:%"), LaunchJti.exp < now - timedelta(minutes=5))
+        )
     await db.commit()
+    return claims
+
+
+async def admin_claims(request: Request, db: Db) -> dict[str, Any]:
+    """Dependency for the §8 routes: system-admin only. An org-admin token is 403."""
+    claims = await verify_admin(request, db)
+    if claims.get("role") != "system-admin":
+        raise ApiError(403, "forbidden", "Kun systemadministratorer.")
     return claims
 
 

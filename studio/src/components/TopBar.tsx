@@ -64,7 +64,7 @@ export function TopBar({ project, budget, headSha, canEdit, publishing, checking
       />
       <div className="topbar__spacer" />
       {budget && <BudgetMeter bucket={budget.build} enabled={budget.enabled} />}
-      {project.appUrl && project.publishedSha && (
+      {project.appUrl && project.publishedSha && !project.appStopped && (
         <a className="btn btn--ghost" href={project.appUrl} target="_blank" rel="noopener">
           <ExternalLink size={16} /> {t("top.openApp")}
         </a>
@@ -82,11 +82,13 @@ export function TopBar({ project, budget, headSha, canEdit, publishing, checking
           <button
             className="btn btn--3d btn--primary"
             onClick={onPublish}
-            disabled={!headSha || state === "published" || publishing}
-            title={checking ? t("top.checkingTitle") : t(`top.${state}Title`)}
+            disabled={!headSha || state === "published" || publishing || !!project.appStopped}
+            title={project.appStopped ? t("top.appStoppedTitle") : checking ? t("top.checkingTitle") : t(`top.${state}Title`)}
           >
             <PublishIcon size={16} />{" "}
-            {checking
+            {project.appStopped
+              ? t("top.appStopped")
+              : checking
               ? t("top.checking")
               : publishing
                 ? t(state === "update" ? "top.updating" : "top.publishing")

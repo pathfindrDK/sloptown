@@ -15,6 +15,11 @@ const NEUTRAL: Record<"light" | "dark", PaletteColours> = {
   dark: { primary: "#a1a1aa", onPrimary: "#18181b", bg: "#18181b", surface: "#24242a", text: "#f4f4f5", muted: "#a1a1aa", border: "#3a3a42" },
 };
 
+const PLAIN: Record<"light" | "dark", PaletteColours> = {
+  light: { primary: "#1f1f1f", onPrimary: "#ffffff", bg: "#ffffff", surface: "#ffffff", text: "#000000", muted: "#555555", border: "#767676" },
+  dark: { primary: "#e8e8e8", onPrimary: "#000000", bg: "#121212", surface: "#121212", text: "#ffffff", muted: "#b0b0b0", border: "#8a8a8a" },
+};
+
 type Props = {
   style: string;
   styleName: string;
@@ -27,7 +32,9 @@ type Props = {
 export function DesignPreview({ style, styleName, palette, paletteName, title }: Props) {
   const t = useT();
   const [mode, setMode] = useState<"light" | "dark">("light");
-  const c = (palette ?? NEUTRAL)[mode];
+  // "Intet tema": the browser's plain look until the teacher describes one.
+  const none = style === "none";
+  const c = (none ? PLAIN : (palette ?? NEUTRAL))[mode];
   const vars = {
     "--pv-primary": c.primary,
     "--pv-on-primary": c.onPrimary,
@@ -46,7 +53,11 @@ export function DesignPreview({ style, styleName, palette, paletteName, title }:
         data-style={style}
         style={vars}
         role="img"
-        aria-label={t("preview.label").replace("{name}", name).replace("{style}", styleName).replace("{palette}", paletteName)}
+        aria-label={
+          none
+            ? t("preview.labelNone").replace("{name}", name)
+            : t("preview.label").replace("{name}", name).replace("{style}", styleName).replace("{palette}", paletteName)
+        }
       >
         <div className="design-preview__bar">
           <span className="design-preview__title">{name}</span>
@@ -68,7 +79,7 @@ export function DesignPreview({ style, styleName, palette, paletteName, title }:
         </div>
       </div>
       <figcaption className="design-preview__caption">
-        <span className="muted">{palette ? `${styleName} · ${paletteName}` : t("preview.random")}</span>
+        <span className="muted">{none ? t("preview.noTheme") : palette ? `${styleName} · ${paletteName}` : t("preview.random")}</span>
         <button
           type="button"
           className="icon-btn"

@@ -22,6 +22,26 @@ def test_container_env_points_vite_at_the_edge(monkeypatch):
     assert container_env(token="vt_x", seed="s1", mode="dev")["VIBE_HMR_CLIENT_PORT"] == "443"
 
 
+def test_container_env_holds_no_platform_secrets(monkeypatch):
+    """The build agent reads web pages (web_fetch), which may try to talk it into sending
+    out what its container holds: nothing there may work outside SlopTown."""
+    from sloptown.config import get_settings
+    from sloptown.orchestrator import container_env
+
+    s = get_settings()
+    secrets = {"openai_api_key": "sk-real-openai-0123456789abcdef", "brave_api_key": "BSA-real-brave-key",
+               "oidc_client_secret": "real-miira-client-secret", "internal_secret": "real-internal-secret",
+               "edge_secret": "real-platform-edge-secret", "smtp_password": "real-smtp-password",
+               "database_url": "postgresql+asyncpg://sloptown:real-db-password@db/sloptown"}
+    for name, value in secrets.items():
+        monkeypatch.setattr(s, name, value)
+    for mode in ("dev", "runtime"):
+        joined = "\n".join(container_env(token="vt_x", seed="s1", mode=mode).values())
+        for name, value in secrets.items():
+            assert value not in joined, (mode, name)
+        assert "real-db-password" not in joined
+
+
 def test_reserved_labels_are_never_app_hosts():
     from sloptown.edge import parse_host
 

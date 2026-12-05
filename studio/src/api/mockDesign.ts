@@ -63,6 +63,18 @@ export const MOCK_DESIGN: DesignCatalog = {
         "en": "Google's Material Design"
       },
       "package": "@materializecss/materialize"
+    },
+    {
+      "id": "none",
+      "name": {
+        "da": "Intet tema",
+        "en": "No theme"
+      },
+      "description": {
+        "da": "Du beskriver selv udseendet i chatten",
+        "en": "You describe the look yourself in the chat"
+      },
+      "palette": false
     }
   ],
   "palettes": [

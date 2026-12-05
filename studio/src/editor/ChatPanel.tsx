@@ -28,10 +28,14 @@ import { Menu } from "../components/Menu";
 import { Modal } from "../components/Modal";
 
 // Files attached in the chat go to the project's hidden .uploads/ (a .zip is unpacked) and the
-// AI is told where they are. Limits match the control plane's.
+// AI is told where they are; a PDF's text and first pages go to the AI with the message.
+// Limits match the control plane's.
 export const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+export const PDF_MAX_BYTES = 50 * 1024 * 1024;
+export const isPdf = (name: string) => name.toLowerCase().endsWith(".pdf");
 export const MAX_UPLOADS = 5;
-const ATTACH_ACCEPT = "image/*,.zip,application/zip,.txt,.md,.csv,.json,.html,.htm,.css,.js,.ts,.tsx,.py,.ino,.svg,.xml";
+const ATTACH_ACCEPT =
+  "image/*,.pdf,application/pdf,.zip,application/zip,.txt,.md,.csv,.json,.html,.htm,.css,.js,.ts,.tsx,.py,.ino,.svg,.xml";
 type Attached = { key: string; name: string; upload?: Upload };
 // An image goes to the AI as a data URL and is also uploaded, so sending it puts it in the
 // app's public library; one that fails to upload still goes to the AI.
@@ -302,8 +306,8 @@ function Conversation({
     const room = MAX_UPLOADS - attached.length;
     if (others.length > room) setError(t("chat.upload.tooMany"));
     for (const f of others.slice(0, Math.max(0, room))) {
-      if (f.size > UPLOAD_MAX_BYTES) {
-        setError(t("chat.upload.tooLarge"));
+      if (isPdf(f.name) ? f.size > PDF_MAX_BYTES : f.size > UPLOAD_MAX_BYTES) {
+        setError(t(isPdf(f.name) ? "chat.upload.pdfTooLarge" : "chat.upload.tooLarge"));
         continue;
       }
       const key = `${Date.now()}-${Math.random()}`;
@@ -401,14 +405,24 @@ function Conversation({
             <ul className="composer__files" aria-label={t("chat.upload.list")}>
               {attached.map((a) => (
                 <li className="file-chip" key={a.key}>
-                  {a.name.toLowerCase().endsWith(".zip") ? <FileArchive size={14} /> : <Paperclip size={14} />}
+                  {a.name.toLowerCase().endsWith(".zip") ? (
+                    <FileArchive size={14} />
+                  ) : isPdf(a.name) ? (
+                    <FileText size={14} />
+                  ) : (
+                    <Paperclip size={14} />
+                  )}
                   <span className="file-chip__name">{a.name}</span>
                   <span className="file-chip__meta">
                     {a.upload ? (
-                      a.upload.kind === "zip" ? `${a.upload.fileCount} ${t("chat.upload.files")}` : null
+                      a.upload.kind === "zip" ? (
+                        `${a.upload.fileCount} ${t("chat.upload.files")}`
+                      ) : a.upload.pdf ? (
+                        t("chat.upload.pdfPages").replace("{n}", String(a.upload.pdf.pages))
+                      ) : null
                     ) : (
                       <>
-                        <LoadingTiles size="xs" /> {t("chat.upload.uploading")}
+                        <LoadingTiles size="xs" /> {t(isPdf(a.name) ? "chat.upload.readingPdf" : "chat.upload.uploading")}
                       </>
                     )}
                   </span>
@@ -615,9 +629,12 @@ function UploadChip({ part }: { part: Extract<Part, { type: "upload" }> }) {
   const zip = part.name.toLowerCase().endsWith(".zip");
   return (
     <div className="file-chip file-chip--sent">
-      {zip ? <FileArchive size={14} /> : <Paperclip size={14} />}
+      {zip ? <FileArchive size={14} /> : isPdf(part.name) ? <FileText size={14} /> : <Paperclip size={14} />}
       <span className="file-chip__name">{part.name}</span>
       {zip && <span className="file-chip__meta">{`${part.fileCount} ${t("chat.upload.files")}`}</span>}
+      {part.pdfPages ? (
+        <span className="file-chip__meta">{t("chat.upload.pdfPages").replace("{n}", String(part.pdfPages))}</span>
+      ) : null}
       {part.public && (
         <span className="file-chip__meta" title={t("chat.upload.publicTitle").replace("{path}", part.public)}>
           {t("chat.upload.public")}

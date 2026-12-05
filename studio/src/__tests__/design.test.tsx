@@ -113,6 +113,57 @@ describe("starting a Vibe", () => {
   });
 });
 
+describe("starting a Vibe with no theme", () => {
+  it("offers 'Intet tema', hides the palettes and tells the teacher to describe the look", async () => {
+    const create = vi.spyOn(api, "createProject").mockResolvedValue(project({ style: "none" }));
+    render(
+      <LocaleProvider locale="da">
+        <StartChooser pid="p1" onCreated={vi.fn()} />
+      </LocaleProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /En app/ }));
+    fireEvent.click(await screen.findByRole("radio", { name: /Skov/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /Intet tema/ }));
+    expect(screen.queryByRole("radio", { name: /Overrask mig/ })).toBeNull();
+    expect(screen.queryByText("Farver")).toBeNull();
+    const preview = screen.getByRole("img", { name: "Forhåndsvisning af Ny Vibe uden tema" });
+    expect(preview.getAttribute("data-style")).toBe("none");
+    expect(screen.getByText("Intet tema: du beskriver udseendet i chatten")).toBeTruthy();
+    expect(screen.getByText(/Skriv i chatten, hvordan appen skal se ud/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    // The palette picked before switching to no theme is not sent.
+    await waitFor(() => expect(create).toHaveBeenCalledWith("p1", "webapp", undefined, { style: "none", palette: undefined }));
+  });
+
+  it("has no palette in Indstillinger, and switching to it asks the AI to strip the look", async () => {
+    const onAskAi = vi.fn();
+    const update = vi.spyOn(api, "updateProject").mockResolvedValue(project({ style: "none" }));
+    render(
+      <LocaleProvider locale="da">
+        <ShellProvider shell={standaloneShell(() => {})}>
+          <SettingsPanel project={project()} onChange={vi.fn()} onAskAi={onAskAi} onUnpublish={vi.fn()} />
+        </ShellProvider>
+      </LocaleProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Designsystem: Miira" }));
+    fireEvent.click(screen.getByRole("option", { name: "Intet tema" }));
+    expect(screen.getByText(/Appen får intet tema/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Skift og spørg AI'en" }));
+    await waitFor(() => expect(onAskAi).toHaveBeenCalledWith(expect.stringContaining("Jeg har valgt intet tema")));
+    expect(update).toHaveBeenCalledWith("p1", { style: "none" });
+    cleanup();
+    render(
+      <LocaleProvider locale="da">
+        <ShellProvider shell={standaloneShell(() => {})}>
+          <SettingsPanel project={project({ style: "none" })} onChange={vi.fn()} onAskAi={vi.fn()} onUnpublish={vi.fn()} />
+        </ShellProvider>
+      </LocaleProvider>,
+    );
+    expect(await screen.findByRole("button", { name: "Designsystem: Intet tema" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Farver/ })).toBeNull();
+  });
+});
+
 describe("design in Indstillinger", () => {
   const renderSettings = (p: Project) => {
     const onChange = vi.fn();

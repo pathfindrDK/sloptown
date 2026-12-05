@@ -48,6 +48,16 @@ SECRETS = [
     ("en privat nøgle", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
 ]
 
+# Fonts, icon fonts and stylesheets from other hosts: every pupil's browser would send its
+# IP address there (GDPR; Google Fonts above all). The edge's CSP blocks them anyway
+# (edge/common.caddy), so the app would also look wrong. The app must carry its fonts.
+FONT_HOSTS = re.compile(
+    r"(?:https?:)?//(?:fonts\.googleapis\.com|fonts\.gstatic\.com|(?:use|p)\.typekit\.net|fonts\.bunny\.net|"
+    r"(?:use|kit|ka-f)\.fontawesome\.com|fonts\.cdnfonts\.com|api\.fontshare\.com|cdn\.fontshare\.com)\b",
+    re.I,
+)
+FONT_SCAN_EXT = (".html", ".htm", ".css", ".scss", ".sass", ".less", *JS_EXT)
+
 # Short Danish titles the studio shows the teacher, by rule.
 TITLES = {
     "fast-poll": "Appen spørger serveren for tit",
@@ -58,8 +68,10 @@ TITLES = {
     "sql-string": "En databaseforespørgsel bygges af tekst",
     "shell": "Koden kører kommandoer gennem en shell",
     "secret": "Der står en hemmelig nøgle i koden",
+    "external-font": "Appen henter skrifttyper fra en anden server",
 }
-SECURITY = {"eval", "sql-string", "shell", "secret"}
+# Never silenced with `vibe-check: ok`.
+SECURITY = {"eval", "sql-string", "shell", "secret", "external-font"}
 
 
 @dataclass(frozen=True)
@@ -335,6 +347,18 @@ def _scan_secrets(path: str, raw: str) -> list[Finding]:
     return found
 
 
+def _scan_fonts(path: str, raw: str) -> list[Finding]:
+    found = []
+    for m in FONT_HOSTS.finditer(raw):
+        found.append(Finding("external-font", path, _line(raw, m.start()),
+            f"Loads fonts or styles from `{m.group(0).lstrip('/:')}`, which sends every visitor's IP address to "
+            "another company (GDPR) and is blocked when the app runs. Put the font files in the app instead: "
+            "`web/public/fonts/` (webapp) or `public/fonts/` (fra bunden), with your own `@font-face` rules, and "
+            "remove the link. Get the files with the web_fetch tool's `save_to` (or ask the teacher to attach "
+            "them), or use the design system's font."))
+    return found
+
+
 def _silenced(raw_lines: list[str], f: Finding) -> bool:
     if f.rule in SECURITY:
         return False
@@ -344,6 +368,8 @@ def _silenced(raw_lines: list[str], f: Finding) -> bool:
 
 def scan_file(path: str, raw: str) -> list[Finding]:
     found = _scan_secrets(path, raw)
+    if path.lower().endswith(FONT_SCAN_EXT):
+        found += _scan_fonts(path, raw)
     if path.startswith("web/") and path.endswith(JS_EXT):
         found += _scan_js(path, strip_js(raw))
     elif path.endswith(".py"):
@@ -386,8 +412,9 @@ def fix_prompt(findings: list[Finding]) -> str:
         f"{items}\n\n"
         "Regler for hele appen, ikke kun linjerne ovenfor: hent data højst hvert 3. sekund (brug live-opdateringer "
         "hvor de findes), vent længere efter hver fejl (backoff, op til et minut), lad aldrig to af de samme "
-        "forespørgsler køre på én gang, giv altid useEffect en afhængighedsliste, og læg aldrig nøgler eller "
-        "adgangskoder i koden. Er en linje ovenfor faktisk i orden, så skriv en kommentar med `vibe-check: ok` og "
-        "hvorfor på linjen før (det gælder ikke nøgler, eval, SQL og shell). Fortæl til sidst kort og uden "
+        "forespørgsler køre på én gang, giv altid useEffect en afhængighedsliste, læg aldrig nøgler eller "
+        "adgangskoder i koden, og hent aldrig skrifttyper eller stylesheets fra andre servere (læg dem i appen). "
+        "Er en linje ovenfor faktisk i orden, så skriv en kommentar med `vibe-check: ok` og "
+        "hvorfor på linjen før (det gælder ikke nøgler, eval, SQL, shell og skrifttyper). Fortæl til sidst kort og uden "
         "tekniske ord, hvad du har rettet."
     )

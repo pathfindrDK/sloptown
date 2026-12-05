@@ -452,6 +452,84 @@ async def test_upload_errors_and_access(env):
     assert (await env.client.post("/api/projects/t1/uploads?name=x.zip", content=b"PK", headers=viewer)).status_code == 403
 
 
+async def test_pdf_goes_to_the_agent_as_text_and_page_images(env):
+    from sqlalchemy import select
+
+    from sloptown.models import AuditLog
+    from sloptown.threads import PDF_IMAGES_PER_TURN, map_part, turns
+
+    owner, oc, thread = await setup(env)
+    ad = dev_base("t1", 4097)
+    pdf = {"pages": 30, "imagePages": 20, "text": "Grammatik.txt", "textChars": 9000,
+           "images": [f"sider/side-{n:02d}.jpg" for n in range(1, 21)], "scanned": False}
+    manifest = {"id": "abcabcabcabc", "name": "Grammatik.pdf", "kind": "file", "dir": ".uploads/abcabcabcabc",
+                "bytes": 40 * 1024 * 1024, "fileCount": 1, "files": ["Grammatik.pdf"], "pdf": pdf}
+    put = env.mock.post(f"{ad}/uploads").respond(json=manifest)
+    # A 40 MB PDF is allowed (50 MB for PDFs), the same size of anything else is not.
+    r = await env.client.post("/api/projects/t1/uploads?name=Grammatik.pdf", content=b"%PDF-" + b"x" * (40 * 1024 * 1024), headers=owner)
+    assert r.status_code == 201 and r.json()["pdf"]["pages"] == 30 and put.called
+    rows = (await env.db.execute(select(AuditLog).where(AuditLog.action == "project.upload"))).scalars().all()
+    assert rows[-1].details["pdfPages"] == 30
+
+    env.mock.post(f"{ad}/uploads/abcabcabcabc/public").respond(json=manifest | {"public": "web/public/Grammatik.pdf"})
+    env.mock.get(f"{ad}/uploads/abcabcabcabc/pdf/text").respond(text="Ordklasser\n\nNavneord ... " + "x" * 70_000)
+    page = env.mock.get(url__regex=rf"{ad}/uploads/abcabcabcabc/pdf/pages/\d+").respond(content=b"\xff\xd8jpeg")
+    r = await env.client.post(f"/api/threads/{thread['id']}/messages",
+                              json={"text": "Lav en quiz ud fra PDF'en", "uploads": ["abcabcabcabc"]}, headers=owner)
+    assert r.status_code == 202
+    await until(lambda: len(oc.prompts) == 1)
+    parts = oc.prompts[0]["parts"]
+    note = parts[1]
+    assert "PDF of 30 pages" in note["text"] and "`.uploads/abcabcabcabc/Grammatik.txt`" in note["text"]
+    assert "Pages 1-20 are attached" in note["text"] and "Ordklasser" in note["text"]
+    assert "<<<PDF TEXT>>>" in note["text"] and "read the .txt for the rest" in note["text"]
+    images = parts[2:]
+    assert len(images) == PDF_IMAGES_PER_TURN == page.call_count
+    assert images[0] == {"type": "file", "mime": "image/jpeg", "url": "data:image/jpeg;base64,/9hqcGVn",
+                         "filename": "vibe-pdf-abcabcabcabc-side-01.jpg"}
+    # The teacher's chat shows the attachment, never the 20 page images.
+    assert map_part(note) == {"type": "upload", "name": "Grammatik.pdf", "fileCount": 1,
+                              "public": "web/public/Grammatik.pdf", "pdfPages": 30}
+    assert all(map_part(p) is None for p in images)
+    oc.gates[0].set()
+    await turns.wait_idle("t1")
+
+
+async def test_pdf_upload_limits_and_errors(env):
+    owner, oc, thread = await setup(env)
+    ad = dev_base("t1", 4097)
+    r = await env.client.post("/api/projects/t1/uploads?name=stor.pdf", content=b"%PDF-" + b"x" * (50 * 1024 * 1024), headers=owner)
+    assert r.status_code == 413 and r.json()["message"] == "PDF-filen er for stor. Den må højst fylde 50 MB."
+    for detail, words in (("encrypted_pdf", "adgangskode"), ("bad_pdf", "kunne ikke læses"), ("pdf_timeout", "for lang tid")):
+        env.mock.post(f"{ad}/uploads").respond(400, json={"detail": detail})
+        r = await env.client.post("/api/projects/t1/uploads?name=a.pdf", content=b"%PDF-1", headers=owner)
+        assert r.status_code == 400 and words in r.json()["message"], (detail, r.json())
+    env.mock.post(f"{ad}/uploads").respond(500, json={"detail": "pdf_tools_missing"})
+    r = await env.client.post("/api/projects/t1/uploads?name=a.pdf", content=b"%PDF-1", headers=owner)
+    assert r.status_code == 503 and r.json()["error"] == "pdf_unavailable"
+
+
+async def test_pdf_material_missing_still_describes_the_files(env):
+    from sloptown.threads import turns
+
+    owner, oc, thread = await setup(env)
+    ad = dev_base("t1", 4097)
+    pdf = {"pages": 2, "imagePages": 2, "text": "scan.txt", "textChars": 0, "images": ["sider/side-01.jpg", "sider/side-02.jpg"], "scanned": True}
+    manifest = {"id": "abcabcabcab0", "name": "scan.pdf", "kind": "file", "dir": ".uploads/abcabcabcab0",
+                "bytes": 10, "fileCount": 1, "files": ["scan.pdf"], "pdf": pdf, "public": None}
+    env.mock.post(f"{ad}/uploads/abcabcabcab0/public").respond(json=manifest)
+    env.mock.get(f"{ad}/uploads/abcabcabcab0/pdf/text").respond(404)
+    env.mock.get(url__regex=rf"{ad}/uploads/abcabcabcab0/pdf/pages/\d+").respond(404)
+    r = await env.client.post(f"/api/threads/{thread['id']}/messages",
+                              json={"text": "Brug scanningen", "uploads": ["abcabcabcab0"]}, headers=owner)
+    assert r.status_code == 202
+    await until(lambda: len(oc.prompts) == 1)
+    parts = oc.prompts[0]["parts"]
+    assert len(parts) == 2 and "probably scanned" in parts[1]["text"] and "sider/" in parts[1]["text"]
+    oc.gates[0].set()
+    await turns.wait_idle("t1")
+
+
 async def unnamed(env, pid):
     """A Vibe started without a name (titleState "default"), its OpenCode and the egress."""
     from sloptown.config import get_settings

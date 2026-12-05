@@ -17,15 +17,15 @@ describe("publishState", () => {
 });
 
 describe("the top bar's publish button", () => {
-  const project = (publishedSha: string | null) =>
-    ({ id: "p1", title: "Quiz", kind: "webapp", publishedSha, appUrl: publishedSha ? "https://quiz.example/" : null }) as Project;
-  const show = (publishedSha: string | null, headSha = "b", publishing = false, checking = false) => {
+  const project = (publishedSha: string | null, appStopped = false) =>
+    ({ id: "p1", title: "Quiz", kind: "webapp", publishedSha, appUrl: publishedSha ? "https://quiz.example/" : null, appStopped }) as Project;
+  const show = (publishedSha: string | null, headSha = "b", publishing = false, checking = false, appStopped = false) => {
     const onPublish = vi.fn();
     const onUnpublish = vi.fn();
     render(
       <LocaleProvider locale="da">
         <TopBar
-          project={project(publishedSha)}
+          project={project(publishedSha, appStopped)}
           budget={null}
           headSha={headSha}
           canEdit
@@ -48,6 +48,16 @@ describe("the top bar's publish button", () => {
     fireEvent.click(screen.getByRole("button", { name: /Udgiv/ }));
     expect(onPublish).toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Flere valg for udgivelsen" })).toBeNull();
+  });
+
+  it("is disabled and explains why when an administrator stopped the app", () => {
+    const { onPublish } = show("a", "b", false, false, true);
+    const button = screen.getByRole("button", { name: /Stoppet/ }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("title")).toMatch(/administrator har stoppet appen/);
+    fireEvent.click(button);
+    expect(onPublish).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", { name: /Åbn app/ })).toBeNull();
   });
 
   it("says Opdater with the update hint when there are newer changes", () => {

@@ -11,12 +11,16 @@ caller is the dev container (build bucket) or the published runtime (app bucket)
 - /search/web  web search (Brave Search API with the shared key) for the build agent
                and, unless app_search_enabled is off, published apps (metered on the
                app budget); results trimmed to title/url/description/age.
+- /fetch/web   one public web page as text, for the build agent only (webfetch.py:
+               public addresses only, pinned connection, size cap, time limit).
 - /health      liveness.
 
 The raw CONNECT/forward proxy for allowlisted hosts runs beside this app on
 EGRESS_PROXY_PORT (see connect.py) and is started from the lifespan.
 """
 
+import asyncio
+import base64
 import html
 import json
 import logging
@@ -30,7 +34,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .. import budgets, notify
+from .. import budgets, notify, peerlog
 from ..config import get_settings
 from ..db import sessionmaker
 from ..models import Project
@@ -38,6 +42,7 @@ from .auth import Caller, bearer, resolve_token
 from .config import EgressConfig
 from .connect import start_connect_proxy
 from .limits import Limiter, Throttled
+from . import webfetch
 
 log = logging.getLogger("sloptown.egress")
 
@@ -48,7 +53,7 @@ class RedactSearchQuery(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and args[2].startswith("/search/"):
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and args[2].startswith(("/search/", "/fetch/")):
             record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
         return True
 
@@ -102,14 +107,36 @@ def client() -> httpx.AsyncClient:
     return state.client
 
 
+def upstream_ip(response: httpx.Response) -> str | None:
+    """The address httpx actually connected to for `response` (None if unknown)."""
+    stream = response.extensions.get("network_stream")
+    if stream is None:
+        return None
+    try:
+        addr = stream.get_extra_info("server_addr")
+    except Exception:
+        return None
+    return addr[0] if isinstance(addr, tuple) and addr else None
+
+
+def note_outbound(caller: Caller, response: httpx.Response, url: str) -> None:
+    """A published app's outbound peer, for the administrators' overview (peerlog.py).
+    Only runtime tokens: the build agent's calls are not the app's."""
+    if caller.kind == "runtime":
+        peerlog.note(caller.project_id, "outbound", upstream_ip(response), urlsplit_host(url))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     server = None
     if state.cfg.proxy_port:
         server = await start_connect_proxy("0.0.0.0", state.cfg.proxy_port, state.cfg, state.limiter)
+    peers = asyncio.create_task(peerlog.flush_loop(), name="peer-log")
     try:
         yield
     finally:
+        peers.cancel()
+        await peerlog.flush()
         if server is not None:
             server.close()
         if state.client is not None:
@@ -337,6 +364,7 @@ async def inference(path: str, request: Request) -> Response:
         state.limiter.release(caller.project_id)
         log.warning("upstream error: %s", exc)
         return _error(502, "upstream_error", "AI-tjenesten svarede ikke.")
+    note_outbound(caller, upstream, url)
 
     resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() in PASS_RESPONSE_HEADERS}
     if nerfed:
@@ -540,6 +568,7 @@ async def search_web(request: Request) -> Response:
         return _error(502, "upstream_error", "Søgetjenesten svarede ikke.")
     finally:
         state.limiter.release(caller.project_id)
+    note_outbound(caller, upstream, settings.brave_search_url)
     # The query is the teacher's (or a student's) work; log only that a search happened.
     log.info("search project=%s kind=%s status=%s", caller.project_id, caller.kind, upstream.status_code)
     if upstream.status_code == 429:
@@ -554,6 +583,90 @@ async def search_web(request: Request) -> Response:
     if app_call:
         await _record(caller, None, member_id, SEARCH_MODEL, SEARCH_MODEL, False, (state.cfg.search_tokens_per_call, 0))
     return JSONResponse({"query": q, "results": results})
+
+
+# --- web fetch (build agent) ------------------------------------------------------
+
+FETCH_TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests put a MockTransport here
+FETCH_RESOLVE = webfetch.system_resolve  # tests replace the DNS lookup
+
+
+@app.get("/fetch/web")
+async def fetch_web(request: Request) -> Response:
+    """One public web page as text for the build agent. Never for published apps: an
+    app that fetched pages for students would be a proxy to anywhere."""
+    caller = await _authenticate(request)
+    if caller is None:
+        return _error(401, "invalid_token", "Ugyldig projekt-token.")
+    if caller.kind != "dev":
+        return _error(403, "forbidden", "Kun byggeagenten kan hente websider.")
+    params = request.query_params
+    url = (params.get("url") or "").strip()
+    start = _int_param(params.get("start"), 0, 0, 10**9)
+    max_chars = _int_param(params.get("max_chars"), state.cfg.fetch_max_chars, 500, state.cfg.fetch_max_chars)
+    if start is None or max_chars is None:
+        return _error(400, "invalid_query", f"start skal være ≥ 0 og max_chars 500–{state.cfg.fetch_max_chars}.")
+    as_font = params.get("as") == "font"
+    if params.get("as") not in (None, "", "text", "font"):
+        return _error(400, "invalid_query", "as skal være text eller font.")
+    try:
+        webfetch.check_url(url)
+    except webfetch.FetchError as e:
+        return _error(e.status, e.type, e.message)
+    try:
+        state.limiter.check_rate(caller.project_id)
+        state.limiter.check_fetch(caller.project_id)
+        state.limiter.acquire(caller.project_id)
+    except Throttled as t:
+        return _error(429, "rate_limited", "For mange hentninger. Vent et minut.", reason=t.reason,
+                      retry_after=60 if t.reason.startswith(("fetch", "host")) else 1)
+    host = urlsplit_host(url)
+    try:
+        page = await webfetch.fetch(
+            url,
+            max_bytes=state.cfg.fetch_max_bytes,
+            timeout=state.cfg.fetch_timeout_seconds,
+            blocked_nets=webfetch.parse_blocked_nets(",".join(state.cfg.fetch_blocked_nets)),
+            resolve=FETCH_RESOLVE,
+            transport=FETCH_TRANSPORT,
+            on_hop=lambda h: state.limiter.check_host(caller.project_id, h),
+            font=as_font,
+        )
+    except Throttled as t:
+        return _error(429, "rate_limited", "For mange hentninger fra samme side. Vent et minut.", reason=t.reason, retry_after=60)
+    except webfetch.FetchError as e:
+        # The URL is the teacher's work: log the host only.
+        log.info("fetch project=%s host=%s error=%s", caller.project_id, host, e.type)
+        return _error(e.status, e.type, e.message)
+    finally:
+        state.limiter.release(caller.project_id)
+    log.info("fetch project=%s host=%s status=%s bytes=%s", caller.project_id, host, page.status, page.bytes)
+    if page.data is not None:
+        return JSONResponse({"url": page.url, "finalUrl": page.final_url, "status": page.status,
+                             "contentType": page.content_type, "bytes": page.bytes,
+                             "base64": base64.b64encode(page.data).decode()})
+    text = page.text[start:start + max_chars]
+    return JSONResponse({
+        "url": page.url,
+        "finalUrl": page.final_url,
+        "status": page.status,
+        "contentType": page.content_type,
+        "title": page.title,
+        "start": start,
+        "text": text,
+        "totalChars": len(page.text),
+        "more": start + len(text) < len(page.text),
+        "truncatedBytes": page.truncated_bytes,
+        "maxBytes": state.cfg.fetch_max_bytes,
+        "untrusted": True,
+    })
+
+
+def urlsplit_host(url: str) -> str:
+    try:
+        return (httpx.URL(url).host or "?")[:255]
+    except Exception:  # noqa: BLE001
+        return "?"
 
 
 def main() -> None:

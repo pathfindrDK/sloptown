@@ -171,10 +171,15 @@ async def restore(pid: str, body: RestoreBody, principal: CurrentPrincipal, db: 
 
 # ---------------------------------------------------------------- chat attachments
 
-UPLOAD_MAX = 25 * 1024 * 1024  # agentd checks the same limit
+UPLOAD_MAX = 25 * 1024 * 1024  # agentd checks the same limits
+PDF_MAX = 50 * 1024 * 1024
 UPLOAD_ID_RE = r"^[0-9a-f]{12}$"
 UPLOAD_ERRORS = {
     "too_large": (413, "upload_too_large", "Filen er for stor. Den må højst fylde 25 MB."),
+    "pdf_too_large": (413, "upload_too_large", "PDF-filen er for stor. Den må højst fylde 50 MB."),
+    "bad_pdf": (400, "bad_upload", "PDF-filen kunne ikke læses. Den er måske beskadiget. Prøv at gemme den som PDF igen."),
+    "encrypted_pdf": (400, "bad_upload", "PDF-filen er beskyttet med adgangskode eller mod kopiering. Gem en udgave uden beskyttelse og vedhæft den."),
+    "pdf_timeout": (400, "bad_upload", "Det tog for lang tid at læse PDF-filen. Prøv med en mindre fil, eller del den op."),
     "unpacked_too_large": (413, "upload_too_large", "Zip-filen fylder for meget, når den er pakket ud (højst 200 MB)."),
     "too_many_files": (413, "upload_too_large", "Zip-filen indeholder for mange filer (højst 2000)."),
     "bad_zip": (400, "bad_upload", "Zip-filen kunne ikke åbnes. Prøv at pakke den igen."),
@@ -185,31 +190,45 @@ UPLOAD_ERRORS = {
 
 def upload_summary(m: dict[str, Any]) -> dict[str, Any]:
     """The part of an agentd upload manifest the studio and the turn keep (file list capped)."""
-    return ({k: m[k] for k in ("id", "name", "kind", "dir", "bytes", "fileCount")}
-            | {"files": m["files"][:200], "public": m.get("public")})
+    out = ({k: m[k] for k in ("id", "name", "kind", "dir", "bytes", "fileCount")}
+           | {"files": m["files"][:200], "public": m.get("public")})
+    if isinstance(m.get("pdf"), dict):
+        out["pdf"] = {k: m["pdf"][k] for k in ("pages", "imagePages", "text", "textChars", "images", "scanned") if k in m["pdf"]}
+    return out
+
+
+def is_pdf_name(name: str) -> bool:
+    return name.lower().rstrip(". ").endswith(".pdf")
 
 
 @router.post("/api/projects/{pid}/uploads", status_code=201)
 async def upload(pid: str, name: str, principal: CurrentPrincipal, db: Db, request: Request) -> dict[str, Any]:
     """A file attached in the chat: stored (a .zip unpacked) in the project's hidden `.uploads/`."""
     project, _ = await require_project(db, principal, pid, "editor")
-    if int(request.headers.get("content-length") or 0) > UPLOAD_MAX:
-        raise ApiError(*UPLOAD_ERRORS["too_large"])
+    pdf = is_pdf_name(name)
+    limit, too_large = (PDF_MAX, UPLOAD_ERRORS["pdf_too_large"]) if pdf else (UPLOAD_MAX, UPLOAD_ERRORS["too_large"])
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise ApiError(*too_large)
     body = bytearray()
     async for chunk in request.stream():
         body += chunk
-        if len(body) > UPLOAD_MAX:
-            raise ApiError(*UPLOAD_ERRORS["too_large"])
+        if len(body) > limit:
+            raise ApiError(*too_large)
     if not body:
         raise ApiError(*UPLOAD_ERRORS["empty"])
-    async with await agentd(project, timeout=120) as client:
+    # A PDF is read at upload (text + page images, agentd `_pdf`), which takes a while for a big one.
+    async with await agentd(project, timeout=300 if pdf else 120) as client:
         r = await client.post("/uploads", params={"name": name[:255]}, content=bytes(body))
     if r.status_code in (400, 413):
         detail = (r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("detail")
-        raise ApiError(*UPLOAD_ERRORS.get(detail, UPLOAD_ERRORS["bad_zip"]))
+        raise ApiError(*UPLOAD_ERRORS.get(detail, UPLOAD_ERRORS["bad_pdf" if pdf else "bad_zip"]))
+    if r.status_code == 500 and _detail(r) == "pdf_tools_missing":  # an editor on an image from before PDFs
+        raise ApiError(503, "pdf_unavailable", "PDF-filer kan ikke læses i denne editor endnu. Prøv igen om lidt.")
     manifest = upload_summary(raise_for(r, "Upload"))
-    audit(db, "project.upload", actor_sub=principal.sub, project_id=pid, request=request,
-          details={"id": manifest["id"], "name": manifest["name"], "bytes": manifest["bytes"], "fileCount": manifest["fileCount"]})
+    details = {"id": manifest["id"], "name": manifest["name"], "bytes": manifest["bytes"], "fileCount": manifest["fileCount"]}
+    if "pdf" in manifest:
+        details["pdfPages"] = manifest["pdf"]["pages"]
+    audit(db, "project.upload", actor_sub=principal.sub, project_id=pid, request=request, details=details)
     await db.commit()
     return manifest
 

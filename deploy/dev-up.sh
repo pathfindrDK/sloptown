@@ -174,6 +174,10 @@ if [ -n "$LEGACY_DOMAIN" ]; then
     -e "SLOPTOWN_LEGACY_STUDIO_HOSTS=[\"studio.$LEGACY_DOMAIN\",\"$LEGACY_DOMAIN\"]")
 fi
 
+# Fake Miira calls the control plane directly (admin, clone and hook routes), which
+# otherwise only lets the edge and egress in (control-plane/sloptown/peers.py).
+if [ -z "$EXTERNAL_MIIRA" ]; then CP_ENV+=(-e 'SLOPTOWN_PEER_CONTAINERS=["sloptown-fake-miira"]'); fi
+
 echo "-- sloptown-db"
 podman run -d --name sloptown-db "${RESTART[@]}" --network $NET --label sloptown=1 \
   -e POSTGRES_USER=sloptown -e POSTGRES_PASSWORD=sloptown -e POSTGRES_DB=sloptown \

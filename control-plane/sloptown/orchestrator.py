@@ -22,8 +22,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
@@ -45,6 +47,17 @@ class SlotSpec:
     network_name: str
     image_tag: str
     token_seed: str
+
+
+@dataclass
+class RuntimeInfo:
+    """A published app's container: its image id, the image pipeline's tag
+    (`sloptown.tag` label, None for a local build), when it was created and if it runs."""
+
+    image: str
+    patch_level: str | None
+    created: datetime | None
+    running: bool
 
 
 class BuildFailed(Exception):
@@ -76,6 +89,7 @@ class Orchestrator(Protocol):
     async def container_image(self, container: str) -> str | None: ...
     async def replace_dev(self, project_id: str, container: str, network: str, volume: str, seed: str) -> str: ...
     async def roll_runtime(self, project_id: str, network: str, volume: str, seed: str) -> bool: ...
+    async def runtime_info(self, project_id: str) -> "RuntimeInfo | None": ...
 
 
 # Bump when the container spec (container or network settings) changes: unclaimed
@@ -138,6 +152,18 @@ def container_env(*, token: str, seed: str, mode: str, project_id: str = "") -> 
         "NO_PROXY": no_proxy,
         "no_proxy": no_proxy,
     }
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    """Podman's RFC 3339 times carry nanoseconds, which fromisoformat can't take."""
+    if not value:
+        return None
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+    try:
+        ts = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
 
 
 def _demux(raw: bytes) -> str:
@@ -563,6 +589,18 @@ class PodmanOrchestrator:
         await self.rename(nxt, name)
         return True
 
+    async def runtime_info(self, project_id: str) -> RuntimeInfo | None:
+        r = await self._client.get(f"{API}/containers/{runtime_container_name(project_id)}/json")
+        if r.status_code != 200:
+            return None
+        info = r.json()
+        image = info.get("Image") or ""
+        label = None
+        img = await self._client.get(f"{API}/images/{image}/json") if image else None
+        if img is not None and img.status_code == 200:
+            label = ((img.json().get("Config") or {}).get("Labels") or {}).get("sloptown.tag") or None
+        return RuntimeInfo(image, label, _parse_time(info.get("Created")), bool((info.get("State") or {}).get("Running")))
+
     async def _healthy(
         self, container: str, network: str, timeout: float = 60, port: int = 8000, path: str = "/healthz"
     ) -> bool:
@@ -590,6 +628,7 @@ class FakeOrchestrator:
         self.platform_ips: dict[str, str] = {}
         self.image = "sha256:fake-image-1"
         self.runtime_image = "sha256:fake-runtime-1"
+        self.runtime_label: str | None = "20261128-0312"  # the image pipeline's tag
         self.build_error: str | None = None  # set to make the next publish fail its build
         self.published_snapshots: dict[str, tuple[bool, bytes]] = {}  # pid -> (built?, snapshot tar)
         self.removed: list[str] = []  # project ids passed to remove_project
@@ -641,7 +680,10 @@ class FakeOrchestrator:
             raise BuildFailed(self.build_error)
         name = runtime_container_name(project_id)
         self.published[project_id] = {"sha": sha, "size": len(tar)}
-        self.containers[name] = {"running": True, "network": network, "image": self.runtime_image, "tag": slot_tag(self.runtime_image)}
+        self.containers[name] = {
+            "running": True, "network": network, "image": self.runtime_image, "tag": slot_tag(self.runtime_image),
+            "label": self.runtime_label, "created": datetime.now(UTC),
+        }
         return name
 
     async def unpublish(self, project_id: str) -> None:
@@ -666,7 +708,14 @@ class FakeOrchestrator:
         if c is None or c.get("tag") == slot_tag(self.runtime_image):
             return False
         c["image"], c["tag"] = self.runtime_image, slot_tag(self.runtime_image)
+        c["label"], c["created"], c["running"] = self.runtime_label, datetime.now(UTC), True
         return True
+
+    async def runtime_info(self, project_id: str) -> RuntimeInfo | None:
+        c = self.containers.get(runtime_container_name(project_id))
+        if c is None:
+            return None
+        return RuntimeInfo(c.get("image", self.runtime_image), c.get("label"), c.get("created"), bool(c.get("running")))
 
 
 _orchestrator: Orchestrator | None = None

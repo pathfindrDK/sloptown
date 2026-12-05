@@ -30,6 +30,14 @@ const step = (msg) => console.log(`- ${msg}`);
   });
   const failed = [];
   page.on("requestfailed", (r) => failed.push(`${r.failure()?.errorText} ${r.url().slice(0, 120)}`));
+  // App and preview hosts: every navigation with its status and whether it set a cookie,
+  // printed on failure (the session handoff into the preview frame is a redirect chain).
+  const hops = [];
+  page.on("response", (r) => {
+    const req = r.request();
+    if (req.isNavigationRequest() && /preview-|\/_vibe\/|app-login|auth\/login/.test(r.url()))
+      hops.push(`${r.status()} ${r.url().slice(0, 140)}${r.headers()["set-cookie"] ? " [set-cookie]" : ""}${r.headers()["location"] ? ` -> ${r.headers()["location"].slice(0, 140)}` : ""}`);
+  });
   page.on("response", (r) => {
     if (r.status() >= 500 && /sloptown\.localhost|miira-apps\.dk/.test(r.url())) errors.push(`HTTP ${r.status()} ${r.url()}`);
   });
@@ -70,6 +78,12 @@ const step = (msg) => console.log(`- ${msg}`);
       await page.screenshot({ path: `${OUT}/browser-start.png` });
       await webapp.click();
       step("chose \"En app\" in the start chooser");
+      // Then name and design (defaults: Miira's look, a random palette) and Start.
+      const start = studio.getByRole("button", { name: /^Start$/ });
+      await start.waitFor({ timeout: 30000 });
+      await page.screenshot({ path: `${OUT}/browser-design.png` });
+      await start.click({ timeout: 30000 }); // waits until the catalog has loaded and it is enabled
+      step("kept the default design and pressed Start");
     }
     await editor.waitFor({ timeout: 90000 });
     step("editor loaded inside the iframe");
@@ -104,6 +118,9 @@ const step = (msg) => console.log(`- ${msg}`);
     console.log("browser test: ok");
   } catch (e) {
     await page.screenshot({ path: `${OUT}/browser-failure.png` }).catch(() => {});
+    if (hops.length) console.error(`  app/preview navigations:\n    ${hops.slice(-20).join("\n    ")}`);
+    const cookies = await page.context().cookies().catch(() => []);
+    console.error(`  cookies: ${cookies.map((c) => `${c.name}@${c.domain}${c.partitionKey ? ` (partition ${c.partitionKey})` : ""}`).join(", ")}`);
     if (failed.length) console.error(`  failed requests:\n    ${failed.join("\n    ")}`);
     for (const f of page.frames()) {
       const text = await f.evaluate(() => document.body?.innerText?.slice(0, 160) ?? "").catch((e) => `<${e.message}>`);

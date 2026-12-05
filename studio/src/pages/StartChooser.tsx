@@ -3,14 +3,15 @@
 // empty project whose page (index.html) can be published as it is (kind="scratch").
 // A webapp then gets a name, a design system and a palette (both can change later
 // under Indstillinger), with a preview beside the choices; skipping the palette
-// leaves it to the control plane's random pick.
+// leaves it to the control plane's random pick. "Intet tema" (style "none") has no
+// palette to pick: the teacher describes the look in the chat.
 import { useState, type ReactNode } from "react";
-import { AppWindow, Cpu, Shuffle } from "lucide-react";
+import { AppWindow, Cpu, PenLine, Shuffle } from "lucide-react";
 import { api } from "../api/client";
 import { DesignPreview } from "../components/DesignPreview";
 import { LoadingTiles } from "../components/Loading";
 import { Swatch } from "../components/Swatch";
-import type { Project, ProjectKind } from "../api/types";
+import { usesPalette, type Project, type ProjectKind } from "../api/types";
 import { useDesign } from "../lib/design";
 import { useLocale, useT } from "../lib/i18n";
 
@@ -30,7 +31,8 @@ export function StartChooser({ pid, onCreated }: { pid: string; onCreated: (p: P
     setFailed(false);
     try {
       const webapp = kind === "webapp";
-      const design = webapp ? { style, palette: palette ?? undefined } : undefined;
+      const themed = usesPalette(catalog?.styles.find((s) => s.id === style));
+      const design = webapp ? { style, palette: (themed && palette) || undefined } : undefined;
       onCreated(await api.createProject(pid, kind, (webapp && title.trim()) || undefined, design));
     } catch {
       setFailed(true);
@@ -93,6 +95,7 @@ export function StartChooser({ pid, onCreated }: { pid: string; onCreated: (p: P
   );
 
   const chosenStyle = catalog?.styles.find((s) => s.id === style);
+  const themed = usesPalette(chosenStyle);
   const chosenPalette = catalog?.palettes.find((p) => p.id === palette) ?? null;
 
   return (
@@ -119,22 +122,33 @@ export function StartChooser({ pid, onCreated }: { pid: string; onCreated: (p: P
               <h2 id="start-style">{t("start.design.style")}</h2>
               <div className="start__grid" role="radiogroup" aria-labelledby="start-style">
                 {catalog.styles.map((s) =>
-                  card(s.id, style === s.id, () => setStyle(s.id), s.name[locale], s.description[locale]),
+                  card(
+                    s.id,
+                    style === s.id,
+                    () => setStyle(s.id),
+                    s.name[locale],
+                    s.description[locale],
+                    usesPalette(s) ? undefined : <PenLine size={18} aria-hidden />,
+                  ),
                 )}
               </div>
-              <h2 id="start-palette">{t("start.design.palette")}</h2>
-              <div className="start__grid start__grid--palettes" role="radiogroup" aria-labelledby="start-palette">
-                {card(null, palette === null, () => setPalette(null), t("start.design.random"), undefined, <Shuffle size={18} aria-hidden />)}
-                {catalog.palettes.map((p) =>
-                  card(p.id, palette === p.id, () => setPalette(p.id), p.name[locale], undefined, <Swatch colours={p.light} />),
-                )}
-              </div>
+              {themed && (
+                <>
+                  <h2 id="start-palette">{t("start.design.palette")}</h2>
+                  <div className="start__grid start__grid--palettes" role="radiogroup" aria-labelledby="start-palette">
+                    {card(null, palette === null, () => setPalette(null), t("start.design.random"), undefined, <Shuffle size={18} aria-hidden />)}
+                    {catalog.palettes.map((p) =>
+                      card(p.id, palette === p.id, () => setPalette(p.id), p.name[locale], undefined, <Swatch colours={p.light} />),
+                    )}
+                  </div>
+                </>
+              )}
             </div>
             <DesignPreview
               style={style}
               styleName={chosenStyle?.name[locale] ?? style}
-              palette={chosenPalette}
-              paletteName={chosenPalette?.name[locale] ?? t("start.design.random")}
+              palette={themed ? chosenPalette : null}
+              paletteName={themed ? (chosenPalette?.name[locale] ?? t("start.design.random")) : ""}
               title={title}
             />
           </div>
@@ -154,7 +168,7 @@ export function StartChooser({ pid, onCreated }: { pid: string; onCreated: (p: P
             {t("start.design.start")}
           </button>
         </div>
-        <p className="muted">{failed ? t("start.failed") : t("start.design.later")}</p>
+        <p className="muted">{failed ? t("start.failed") : t(themed ? "start.design.later" : "start.design.laterNone")}</p>
       </div>
     </div>
   );

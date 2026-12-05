@@ -454,7 +454,13 @@ async def admin_call(body: dict[str, Any] = Body(...), u: MiiraUser = Depends(cu
     path = str(body.get("path", ""))
     if method not in ("GET", "PUT", "POST") or not path.startswith("/admin/v1/"):
         raise HTTPException(400, "only /admin/v1/* with GET/PUT/POST")
-    jwt_ = sign({"aud": "sloptown-admin", "sub": service_sub(u.id), "name": u.name, "role": u.role}, ttl=60)
+    claims: dict[str, Any] = {"aud": "sloptown-admin", "sub": service_sub(u.id), "name": u.name, "role": u.role}
+    # `orgAdmin: { org, projects }` signs a school administrator's token instead (contract
+    # §8a): only the operations routes, only those project ids.
+    org_admin = body.get("orgAdmin")
+    if isinstance(org_admin, dict):
+        claims.update(role="org-admin", org=str(org_admin.get("org", "fake-org")), projects=list(org_admin.get("projects") or []))
+    jwt_ = sign(claims, ttl=60)
     async with httpx.AsyncClient(timeout=10) as client:
         try:
             r = await client.request(
